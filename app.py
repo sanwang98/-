@@ -5923,5 +5923,3 @@ st.markdown("""
     · 非Ozon官方软件
 </div>
 """, unsafe_allow_html=True)
-python -m pip install -r requirements.txt
-python -m streamlit run app.py
