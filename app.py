@@ -1,397 +1,236 @@
 # -*- coding: utf-8 -*-
 # ============================================================
-# OZON 智选 ERP V6.0
-# 新店无 Seller API 全链路智能运营系统
+# Ozon 智选 ERP V7.0
+# 全自动无人值守实战版
 #
-# 商业级 SaaS 驾驶舱
-# 影刀无表头 Excel 智能读取
-# 自动利润测算 / SQLite 本地数据库
-# GoogleTranslator 中俄双向翻译
-# Ozon 批量上架草稿 / 官方模板填充
+# 网页模式：
+# python -m streamlit run app.py
 #
-# 启动：python -m streamlit run app.py
+# 独立无人值守分析模式：
+# python app.py --worker
 # ============================================================
 
 import io
 import re
+import os
+import sys
 import csv
 import json
 import math
-import html
-import sqlite3
+import time
+import uuid
 import hashlib
+import sqlite3
+import tempfile
+import subprocess
 import unicodedata
-import urllib.request
-import xml.etree.ElementTree as ET
 
 from pathlib import Path
-from datetime import datetime, date, timedelta
+from datetime import datetime
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 import pandas as pd
-import streamlit as st
-import plotly.express as px
-import plotly.graph_objects as go
 
-from streamlit_option_menu import option_menu
-from deep_translator import GoogleTranslator
 from openpyxl import load_workbook
-from openpyxl.styles import Font, PatternFill, Alignment
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import column_index_from_string
 
 
 # ============================================================
-# 01. 系统配置
+# 01. 文件路径与系统配置
 # ============================================================
-
-st.set_page_config(
-    page_title="Ozon 智选 ERP V6.0",
-    page_icon="📊",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
 
 BASE_DIR = Path(__file__).resolve().parent
+
+PRODUCT_FILE = BASE_DIR / "ozon_auto_data.xlsx"
+MONITOR_FILE = BASE_DIR / "store_monitor.json"
+
+UPLOAD_FILE = BASE_DIR / "ozon_upload_ready.xlsx"
+UPLOAD_MANIFEST = BASE_DIR / "ozon_upload_manifest.json"
+UPLOAD_RECEIPT = BASE_DIR / "ozon_upload_receipt.json"
+
+REPLY_FILE = BASE_DIR / "ozon_reply_ready.json"
+REPLY_MANIFEST = BASE_DIR / "ozon_reply_manifest.json"
+REPLY_RECEIPT = BASE_DIR / "ozon_reply_receipt.json"
+
+TEMPLATE_FILE = BASE_DIR / "ozon_official_template.xlsx"
+TEMPLATE_CONFIG = BASE_DIR / "template_config.json"
+
+SETTINGS_FILE = BASE_DIR / "erp_settings.json"
+
 DB_FILE = BASE_DIR / "ozon_erp.db"
-AUTO_FILE = BASE_DIR / "ozon_auto_data.csv"
 
-BLUE = "#3478F6"
-DARK_BLUE = "#005BFF"
-GREEN = "#18B982"
-RED = "#F25555"
-ORANGE = "#F5A623"
-PURPLE = "#8B72F6"
-TEXT = "#24344D"
-MUTED = "#8492A6"
-BG = "#F2F5F9"
+ARCHIVE_DIR = BASE_DIR / "erp_archive"
 
-EXCEL_MIME = (
-    "application/vnd.openxmlformats-officedocument."
-    "spreadsheetml.sheet"
-)
+ARCHIVE_DIR.mkdir(exist_ok=True)
+
+REFRESH_SECONDS = 30
+
+DEFAULT_SETTINGS = {
+    "exchange_rate": 13.5,
+    "commission": 15.0,
+    "withdrawal": 2.0,
+    "first_fee": 15.0,
+    "extra_fee": 3.0,
+    "other_fee": 0.0,
+    "cost_ratio": 35.0,
+    "default_weight": 400,
+    "default_sales": 300,
+    "default_reviews": 50,
+    "min_profit": 15.0,
+    "min_margin": 20.0,
+    "target_margin": 25.0,
+    "max_file_age_hours": 24,
+    "translation_enabled": True,
+    "translations_per_cycle": 3
+}
 
 
 # ============================================================
-# 02. 商业级 SaaS ERP 全局视觉
+# 02. 安全读取及原子写入
+# 避免影刀读取尚未写完的Excel
 # ============================================================
 
-st.markdown("""
-<style>
+def atomic_write(path, content):
 
-.stApp {
-    background: #F2F5F9;
-    color: #24344D;
-}
+    path = Path(path)
 
-[data-testid="stHeader"] {
-    background: transparent;
-}
+    fd, temp_path = tempfile.mkstemp(
+        prefix=".erp_",
+        suffix=".tmp",
+        dir=str(path.parent)
+    )
 
-[data-testid="stDecoration"] {
-    display: none;
-}
+    try:
 
-[data-testid="stToolbar"] {
-    visibility: hidden;
-}
+        with os.fdopen(fd, "wb") as f:
 
-#MainMenu, footer {
-    visibility: hidden;
-}
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
 
-.block-container {
-    max-width: 100%;
-    padding: 1.6rem 1.7rem 2rem 1.7rem;
-}
+        os.replace(temp_path, path)
 
-[data-testid="stSidebar"] {
-    background: linear-gradient(
-        180deg,
-        #E8EEF9 0%,
-        #FFFFFF 100%
-    );
-    border-right: 1px solid #E3E9F2;
-}
+    finally:
 
-[data-testid="stSidebar"] > div {
-    background: transparent;
-}
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
 
-[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
-    gap: 0.65rem;
-}
 
-[data-testid="stVerticalBlockBorderWrapper"],
-div[data-testid="stVerticalBlock"][style*="border"] {
-    background-color: #FFFFFF;
-    border-radius: 12px;
-    border-color: #E9EEF5;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.04);
-}
+def write_json(path, data):
 
-[data-testid="stMetric"] {
-    background: #FFFFFF;
-    border-radius: 12px;
-    padding: 10px;
-}
+    content = json.dumps(
+        data,
+        ensure_ascii=False,
+        indent=2,
+        allow_nan=False
+    ).encode("utf-8")
 
-[data-testid="stMetricValue"] {
-    color: #24344D;
-    font-size: 27px;
-    font-weight: 750;
-}
+    atomic_write(path, content)
 
-[data-testid="stMetricLabel"] {
-    color: #8492A6;
-    font-size: 13px;
-}
 
-[data-testid="stDataFrame"] {
-    border-radius: 10px;
-    background: #FFFFFF;
-}
+def stable_read(path):
 
-.stButton > button,
-.stDownloadButton > button {
-    border-radius: 8px;
-    min-height: 40px;
-    font-weight: 600;
-}
+    path = Path(path)
 
-.stButton > button[kind="primary"] {
-    background: #3478F6;
-    border: 1px solid #3478F6;
-    color: #FFFFFF;
-}
+    before = path.stat()
 
-h1, h2, h3, h4 {
-    color: #24344D;
-}
+    content = path.read_bytes()
 
-.erp-brand {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    margin: 8px 0 20px 0;
-}
+    after = path.stat()
 
-.brand-icon {
-    width: 42px;
-    height: 42px;
-    border-radius: 11px;
-    background: linear-gradient(135deg,#005BFF,#659BFF);
-    color: white;
-    font-size: 19px;
-    font-weight: 800;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-}
+    if (
+        before.st_size != after.st_size
+        or before.st_mtime_ns != after.st_mtime_ns
+    ):
 
-.brand-name {
-    font-size: 19px;
-    color: #24344D;
-    font-weight: 750;
-}
+        raise ValueError(
+            "文件正在同步更新，下次刷新重新读取。"
+        )
 
-.brand-desc {
-    font-size: 11px;
-    color: #8492A6;
-}
+    return content
 
-.page-title {
-    font-size: 27px;
-    font-weight: 750;
-    color: #24344D;
-    margin-bottom: 3px;
-}
 
-.page-subtitle {
-    font-size: 13px;
-    color: #8492A6;
-    margin-bottom: 18px;
-}
+def read_json(path, default=None):
 
-.card-title {
-    font-size: 15px;
-    font-weight: 700;
-    margin-bottom: 12px;
-    color: #24344D;
-}
+    if not Path(path).exists():
+        return default
 
-.kpi-label {
-    font-size: 12px;
-    color: #8492A6;
-    white-space: nowrap;
-}
+    return json.loads(
+        stable_read(path).decode("utf-8-sig")
+    )
 
-.kpi-value {
-    font-size: 27px;
-    font-weight: 800;
-    color: #24344D;
-    margin: 7px 0;
-    line-height: 1.3;
-}
 
-.delta-up {
-    display: inline-block;
-    background: #E9F9F2;
-    color: #18A873;
-    border-radius: 5px;
-    padding: 2px 6px;
-    font-size: 11px;
-}
+def now_text():
 
-.delta-down {
-    display: inline-block;
-    background: #FFF0F0;
-    color: #F25555;
-    border-radius: 5px;
-    padding: 2px 6px;
-    font-size: 11px;
-}
+    return datetime.now().strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
 
-.delta-neutral {
-    display: inline-block;
-    background: #F2F5F9;
-    color: #8492A6;
-    border-radius: 5px;
-    padding: 2px 6px;
-    font-size: 11px;
-}
 
-.progress-track {
-    height: 7px;
-    border-radius: 10px;
-    background: #EDF2FA;
-    overflow: hidden;
-    margin: 5px 0 14px 0;
-}
+def file_time(path):
 
-.progress-fill {
-    height: 7px;
-    border-radius: 10px;
-    background: linear-gradient(90deg,#3478F6,#72A5FF);
-}
+    if not Path(path).exists():
+        return "尚未生成"
 
-.progress-label {
-    display: flex;
-    justify-content: space-between;
-    font-size: 12px;
-    gap: 8px;
-    color: #42526A;
-}
+    return datetime.fromtimestamp(
+        Path(path).stat().st_mtime
+    ).strftime("%Y-%m-%d %H:%M:%S")
 
-.alert-item {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    padding: 11px 0;
-    border-bottom: 1px solid #F0F3F8;
-    font-size: 13px;
-}
 
-.status-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    flex-shrink: 0;
-}
+def file_is_fresh(path, settings):
 
-.kanban-head {
-    font-size: 12px;
-    font-weight: 700;
-    background: #EAF0FB;
-    padding: 10px 7px;
-    border-radius: 8px;
-    margin-bottom: 8px;
-    text-align: center;
-}
+    if not Path(path).exists():
+        return False
 
-.kanban-item {
-    background: #F7F9FD;
-    border: 1px solid #E8EDF5;
-    border-radius: 8px;
-    padding: 9px;
-    margin-bottom: 7px;
-    font-size: 12px;
-    overflow-wrap: anywhere;
-}
+    age = (
+        time.time()
+        - Path(path).stat().st_mtime
+    )
 
-.erp-status {
-    background: #EAF8F0;
-    color: #169B68;
-    border-radius: 9px;
-    padding: 13px;
-    font-size: 12px;
-    margin-top: 18px;
-}
+    return (
+        0 <= age
+        <= settings["max_file_age_hours"] * 3600
+    )
 
-.event-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 12px;
-}
 
-.event-table td,
-.event-table th {
-    border-bottom: 1px solid #EDF1F6;
-    padding: 11px 7px;
-    text-align: left;
-}
+def load_settings():
 
-.event-table th {
-    background: #F6F8FB;
-    color: #8492A6;
-}
+    config = read_json(SETTINGS_FILE, {})
 
-.tag-green,
-.tag-blue,
-.tag-orange {
-    padding: 3px 7px;
-    border-radius: 5px;
-    white-space: nowrap;
-    font-size: 11px;
-}
+    if not isinstance(config, dict):
+        config = {}
 
-.tag-green {
-    background: #E8F8F0;
-    color: #18A873;
-}
-
-.tag-blue {
-    background: #EAF1FF;
-    color: #3478F6;
-}
-
-.tag-orange {
-    background: #FFF5E5;
-    color: #D99522;
-}
-
-</style>
-""", unsafe_allow_html=True)
+    return {
+        **DEFAULT_SETTINGS,
+        **config
+    }
 
 
 # ============================================================
-# 03. SQLite 数据库
-# 兼容之前V3.5、V3.6、V3.7数据库
+# 03. SQLite 持久化缓存
 # ============================================================
 
 @contextmanager
 def db():
-    conn = sqlite3.connect(str(DB_FILE), timeout=15)
+
+    conn = sqlite3.connect(
+        str(DB_FILE),
+        timeout=30
+    )
 
     try:
+
         yield conn
         conn.commit()
 
     except Exception:
+
         conn.rollback()
         raise
 
     finally:
+
         conn.close()
 
 
@@ -400,102 +239,40 @@ def init_db():
     with db() as conn:
 
         conn.executescript("""
-        CREATE TABLE IF NOT EXISTS listing_pool (
-            product_id TEXT PRIMARY KEY,
-            payload TEXT NOT NULL,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        CREATE TABLE IF NOT EXISTS v7_translations (
+            cache_key TEXT PRIMARY KEY,
+            result TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL,
+            updated_at REAL NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS imported_reports (
-            report_name TEXT PRIMARY KEY,
-            payload TEXT NOT NULL,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        CREATE TABLE IF NOT EXISTS v7_queued (
+            kind TEXT NOT NULL,
+            item_key TEXT NOT NULL,
+            batch_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(kind, item_key)
         );
 
-        CREATE TABLE IF NOT EXISTS dashboard_history (
-            day TEXT PRIMARY KEY,
-            payload TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS operation_events (
+        CREATE TABLE IF NOT EXISTS v7_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             event_time TEXT NOT NULL,
-            event_name TEXT NOT NULL,
-            event_status TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS customer_tasks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            message TEXT NOT NULL,
-            translation TEXT DEFAULT '',
-            reply TEXT DEFAULT '',
-            status TEXT DEFAULT '待处理',
-            created_at TEXT NOT NULL
+            message TEXT NOT NULL
         );
         """)
 
 
-def records(df):
-    return json.loads(
-        df.to_json(
-            orient="records",
-            force_ascii=False,
-            date_format="iso"
-        )
-    )
-
-
-def save_report(name, df):
-
-    payload = df.to_json(
-        orient="records",
-        force_ascii=False,
-        date_format="iso"
-    )
+def log_event(message):
 
     with db() as conn:
 
         conn.execute("""
-            INSERT INTO imported_reports
-            (report_name, payload)
+            INSERT INTO v7_events
+            (event_time, message)
             VALUES (?, ?)
-
-            ON CONFLICT(report_name)
-            DO UPDATE SET
-                payload = excluded.payload,
-                updated_at = CURRENT_TIMESTAMP
-        """, (name, payload))
-
-
-def load_report(name):
-
-    with db() as conn:
-
-        row = conn.execute("""
-            SELECT payload
-            FROM imported_reports
-            WHERE report_name = ?
-        """, (name,)).fetchone()
-
-    if row is None:
-        return pd.DataFrame()
-
-    return pd.DataFrame(json.loads(row[0]))
-
-
-def add_event(name, status="完成"):
-
-    with db() as conn:
-
-        conn.execute("""
-            INSERT INTO operation_events
-            (event_time, event_name, event_status)
-            VALUES (?, ?, ?)
         """, (
-            datetime.now().strftime("%Y-%m-%d %H:%M"),
-            name,
-            status
+            now_text(),
+            message
         ))
 
 
@@ -506,414 +283,29 @@ def load_events():
         return pd.read_sql_query("""
             SELECT
                 event_time AS 时间,
-                event_name AS 运营动态,
-                event_status AS 状态
-            FROM operation_events
+                message AS 运行记录
+            FROM v7_events
             ORDER BY id DESC
-            LIMIT 8
+            LIMIT 30
         """, conn)
 
 
-def pending_messages():
+def queued_keys(kind):
 
     with db() as conn:
 
-        return int(conn.execute("""
-            SELECT COUNT(*)
-            FROM customer_tasks
-            WHERE status = '待处理'
-        """).fetchone()[0])
-
-
-def save_customer_task(message, translation, reply):
-
-    with db() as conn:
-
-        conn.execute("""
-            INSERT INTO customer_tasks
-            (message, translation, reply, created_at)
-            VALUES (?, ?, ?, ?)
-        """, (
-            message,
-            translation,
-            reply,
-            datetime.now().isoformat(timespec="minutes")
-        ))
-
-
-def load_customer_tasks():
-
-    with db() as conn:
-
-        return pd.read_sql_query("""
-            SELECT
-                id,
-                message AS 买家消息,
-                translation AS 中文翻译,
-                reply AS 俄语回复,
-                status AS 状态,
-                created_at AS 创建时间
-            FROM customer_tasks
-            ORDER BY id DESC
-        """, conn)
-
-
-try:
-    init_db()
-
-except Exception as error:
-    st.warning(f"数据库初始化失败：{error}")
-    st.stop()
-
-
-# ============================================================
-# 04. 会话初始化
-# ============================================================
-
-DEFAULT_STATE = {
-    "revision": 0,
-    "pool_revision": 0,
-    "flash": "",
-    "raw_data": None,
-    "source_name": "",
-    "initialized": False,
-    "buyer_translation": "",
-    "reply_translation": "",
-    "fx_rate": 13.5,
-    "fx_source": "手动测算汇率",
-    "fx_date": "",
-    "generated_export": None,
-    "import_mapping": {},
-    "import_header": None
-}
-
-for key, value in DEFAULT_STATE.items():
-
-    if key not in st.session_state:
-        st.session_state[key] = value
-
-
-def refresh(message):
-
-    st.session_state.flash = message
-    st.rerun()
-
-
-def page_header(title, subtitle):
-
-    st.markdown(
-        f"""
-        <div class="page-title">{html.escape(title)}</div>
-        <div class="page-subtitle">
-            {html.escape(subtitle)}
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
-
-    if st.session_state.flash:
-
-        st.success(st.session_state.flash)
-        st.session_state.flash = ""
-
-
-def card_title(title):
-
-    st.markdown(
-        f'<div class="card-title">{html.escape(title)}</div>',
-        unsafe_allow_html=True
-    )
-
-
-# ============================================================
-# 05. 卢布汇率更新
-# 俄罗斯央行公开日度汇率，不需要API Key
-# ============================================================
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_cbr_rate():
-
-    url = "https://www.cbr.ru/scripts/XML_daily.asp"
-
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": "OzonERP/6.0"}
-    )
-
-    with urllib.request.urlopen(
-        request,
-        timeout=8
-    ) as response:
-
-        root = ET.fromstring(response.read())
-
-    for item in root.findall("Valute"):
-
-        if item.findtext("CharCode") == "CNY":
-
-            nominal = float(
-                item.findtext("Nominal")
-            )
-
-            value = float(
-                item.findtext("Value").replace(",", ".")
-            )
-
-            rate = value / nominal
-
-            if not math.isfinite(rate) or rate <= 0:
-                raise ValueError("汇率数据无效")
-
-            return rate, root.attrib.get("Date", "")
-
-    raise ValueError("未找到人民币汇率")
-
-
-def mark_manual_fx():
-
-    st.session_state.fx_source = "手动测算汇率"
-    st.session_state.fx_date = ""
-
-
-# ============================================================
-# 06. 左侧导航栏与财务参数
-# ============================================================
-
-PAGES = [
-    "数据驾驶舱",
-    "影刀抓数与智能选品",
-    "自动译俄语上架",
-    "店铺诊断与促单",
-    "双语客服与评价"
-]
-
-with st.sidebar:
-
-    st.markdown("""
-    <div class="erp-brand">
-        <div class="brand-icon">OZ</div>
-        <div>
-            <div class="brand-name">Ozon 智选 ERP</div>
-            <div class="brand-desc">
-                SMART BUSINESS SYSTEM V6.0
-            </div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    page = option_menu(
-        menu_title=None,
-        options=PAGES,
-        icons=[
-            "speedometer2",
-            "database",
-            "translate",
-            "graph-up-arrow",
-            "chat-dots"
-        ],
-        default_index=0,
-        key="erp_navigation",
-        styles={
-            "container": {
-                "padding": "0px",
-                "background-color": "transparent"
-            },
-            "icon": {
-                "font-size": "17px"
-            },
-            "nav-link": {
-                "font-size": "14px",
-                "text-align": "left",
-                "padding": "13px 12px",
-                "margin": "4px 0px",
-                "border-radius": "24px",
-                "--hover-color": "#DCE8FD"
-            },
-            "nav-link-selected": {
-                "background-color": "#3478F6",
-                "color": "#FFFFFF",
-                "font-weight": "600",
-                "border-radius": "24px"
-            }
+        return {
+            row[0]
+            for row in conn.execute("""
+                SELECT item_key
+                FROM v7_queued
+                WHERE kind = ?
+            """, (kind,))
         }
-    )
-
-    st.divider()
-
-    with st.expander("财务核算参数", expanded=True):
-
-        if st.button(
-            "更新央行公布汇率",
-            use_container_width=True
-        ):
-
-            try:
-
-                rate, rate_date = fetch_cbr_rate()
-
-                st.session_state.fx_rate = float(
-                    round(rate, 4)
-                )
-
-                st.session_state.fx_source = "俄罗斯央行"
-                st.session_state.fx_date = rate_date
-
-            except Exception:
-
-                st.warning(
-                    "联网汇率更新失败，继续使用原有汇率。"
-                )
-
-        exchange_rate = st.number_input(
-            "人民币兑卢布汇率",
-            min_value=0.01,
-            step=0.1,
-            format="%.4f",
-            key="fx_rate",
-            on_change=mark_manual_fx
-        )
-
-        st.caption(
-            st.session_state.fx_source
-            + " "
-            + st.session_state.fx_date
-        )
-
-        commission = st.slider(
-            "Ozon平台佣金率（%）",
-            0.0, 60.0, 15.0, 0.5
-        )
-
-        withdrawal = st.slider(
-            "提现及汇损率（%）",
-            0.0, 20.0, 2.0, 0.5
-        )
-
-        first_fee = st.slider(
-            "物流基础费（元）",
-            0.0, 200.0, 15.0, 1.0
-        )
-
-        extra_fee = st.slider(
-            "每100g续重费（元）",
-            0.0, 50.0, 3.0, 0.5
-        )
-
-        other_fee = st.number_input(
-            "其他单件成本（元）",
-            min_value=0.0,
-            value=0.0
-        )
-
-    with st.expander("智能估算参数"):
-
-        cost_ratio = st.slider(
-            "预估采购成本比例（%）",
-            0, 100, 35
-        )
-
-        default_weight = st.number_input(
-            "默认重量（g）",
-            min_value=1,
-            value=400,
-            step=50
-        )
-
-        default_sales = st.number_input(
-            "默认月销量",
-            min_value=0,
-            value=300
-        )
-
-        default_reviews = st.number_input(
-            "默认评论数",
-            min_value=0,
-            value=50
-        )
-
-    with st.expander("选品与自动定价"):
-
-        min_profit = st.number_input(
-            "最低单件净利润（元）",
-            value=15.0
-        )
-
-        min_margin = st.slider(
-            "最低净利率（%）",
-            0, 80, 20
-        )
-
-        min_sales = st.number_input(
-            "最低月销量",
-            min_value=0,
-            value=100
-        )
-
-        max_reviews = st.number_input(
-            "最高评论数",
-            min_value=0,
-            value=500
-        )
-
-        target_margin = st.slider(
-            "目标净利率（%）",
-            0, 80, 25
-        )
-
-        discount_rate = st.slider(
-            "计划活动折扣（%）",
-            0, 70, 15
-        )
-
-        allow_estimates = st.checkbox(
-            "允许估算商品参与筛选",
-            value=True
-        )
-
-    with st.expander("店铺诊断标准"):
-
-        exposure_target = st.number_input(
-            "报表周期最低曝光量",
-            min_value=1,
-            value=1000
-        )
-
-        ctr_target = st.number_input(
-            "目标点击率（%）",
-            min_value=0.1,
-            max_value=100.0,
-            value=1.5
-        )
-
-        cvr_target = st.number_input(
-            "目标订单转化率（%）",
-            min_value=0.1,
-            max_value=100.0,
-            value=2.0
-        )
-
-        click_sample = st.number_input(
-            "最低转化诊断点击样本",
-            min_value=1,
-            value=30
-        )
-
-    st.markdown("""
-        <div class="erp-status">
-            ● 新店免API模式 · 运行中
-            <br>SQLite 本地数据库
-            <br>Ozon 智选 ERP V6.0
-        </div>
-    """, unsafe_allow_html=True)
-
-    st.caption(
-        "平台费率及默认销量为可调整测算参数。"
-        "翻译和汇率更新需要联网。"
-    )
 
 
 # ============================================================
-# 07. 公共数据清洗工具
+# 04. 通用清洗工具
 # ============================================================
 
 def txt(value):
@@ -924,12 +316,12 @@ def txt(value):
     return str(value).strip()
 
 
-def norm(value):
+def normalize(value):
 
     return unicodedata.normalize(
         "NFKC",
         txt(value)
-    ).strip()
+    )
 
 
 def header_key(value):
@@ -937,30 +329,44 @@ def header_key(value):
     return re.sub(
         r"[\s_\-(),.，。:/]+",
         "",
-        norm(value).casefold()
+        normalize(value).casefold()
     )
 
 
-URL_RE = re.compile(
-    r'https?://[^\s<>"\'，。；]+',
-    re.IGNORECASE
-)
+def digest(value):
+
+    return hashlib.sha256(
+        str(value).encode("utf-8")
+    ).hexdigest()
+
+
+def confirmed(value):
+
+    return txt(value).casefold() in {
+        "1", "1.0", "true", "yes",
+        "是", "已核实", "确认"
+    }
 
 
 def get_url(value):
 
-    urls = URL_RE.findall(txt(value))
+    urls = re.findall(
+        r'https?://[^\s<>"\'，。；]+',
+        txt(value),
+        flags=re.I
+    )
 
     if not urls:
         return ""
 
     products = [
-        u for u in urls
-        if "/product/" in u.lower()
+        url for url in urls
+        if "/product/" in url.lower()
     ]
 
     return (
-        products[0] if products else urls[0]
+        products[0]
+        if products else urls[0]
     ).rstrip(".,;)]}")
 
 
@@ -968,11 +374,11 @@ def valid_url(value):
 
     try:
 
-        u = urlsplit(txt(value))
+        url = urlsplit(txt(value))
 
         return (
-            u.scheme in ("http", "https")
-            and bool(u.hostname)
+            url.scheme in ("https", "http")
+            and bool(url.hostname)
         )
 
     except ValueError:
@@ -980,24 +386,15 @@ def valid_url(value):
         return False
 
 
-def has_ruble(value):
-
-    return bool(re.search(
-        r"₽|RUB|руб\.?",
-        norm(value),
-        re.IGNORECASE
-    ))
-
-
-def number(value):
+def number(value, default=math.nan):
 
     if isinstance(value, bool):
-        return math.nan
+        return default
 
-    s = norm(value)
+    s = normalize(value)
 
     if not s or get_url(s):
-        return math.nan
+        return default
 
     s = re.sub(
         r"(?i)^(₽|RUB|CNY|¥|￥)\s*",
@@ -1013,20 +410,23 @@ def number(value):
 
     s = re.sub(r"\s+", "", s)
 
+    # 1.299,50
     if re.fullmatch(
-        r"[+-]?\d{1,3}(\.\d{3})+,\d+",
+        r"[+-]?\d{1,3}(?:\.\d{3})+,\d+",
         s
     ):
 
         s = s.replace(".", "").replace(",", ".")
 
+    # 1,299.50
     elif re.fullmatch(
-        r"[+-]?\d{1,3}(,\d{3})+(\.\d+)?",
+        r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?",
         s
     ):
 
         s = s.replace(",", "")
 
+    # 1299,50
     elif re.fullmatch(
         r"[+-]?\d+,\d{1,2}",
         s
@@ -1034,530 +434,370 @@ def number(value):
 
         s = s.replace(",", ".")
 
-    if not re.fullmatch(
-        r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)",
-        s
-    ):
-
-        return math.nan
-
     try:
 
         n = float(s)
 
-        return n if math.isfinite(n) else math.nan
+        return n if math.isfinite(n) else default
 
     except (ValueError, TypeError):
 
-        return math.nan
+        return default
 
 
 def price_number(value):
 
-    s = norm(value)
+    s = normalize(value)
 
-    if has_ruble(s):
+    has_currency = bool(
+        re.search(
+            r"₽|RUB|руб\.?",
+            s,
+            flags=re.I
+        )
+    )
 
-        grouped = re.sub(
+    if has_currency:
+
+        clean = re.sub(
             r"(?i)(₽|RUB|руб\.?)",
             "",
             s
         ).strip()
 
         if re.fullmatch(
-            r"\d{1,3}(\.\d{3})+",
-            grouped
+            r"\d{1,3}(?:\.\d{3})+",
+            clean
         ):
 
-            return float(grouped.replace(".", ""))
+            return float(clean.replace(".", ""))
 
-    direct = number(value)
+    direct = number(s)
 
     if math.isfinite(direct) and direct > 0:
         return direct
 
-    if not has_ruble(s):
-        return math.nan
+    # 一格存在多个卢布价格时，只取第一个
+    if has_currency:
 
-    token = (
-        r"\d{1,3}(?:[ \u00a0\u202f.,]\d{3})+"
-        r"(?:[.,]\d{1,2})?"
-        r"|\d+(?:[.,]\d{1,2})?"
-    )
+        match = re.search(
+            r"(\d[\d \u00a0\u202f.,]*)\s*(?:₽|RUB|руб\.?)",
+            s,
+            flags=re.I
+        )
 
-    pattern = (
-        rf"({token})\s*(?:₽|RUB|руб\.?)"
-        rf"|(?:₽|RUB|руб\.?)\s*({token})"
-    )
+        if match:
 
-    for match in re.finditer(
-        pattern,
-        s,
-        re.IGNORECASE
-    ):
+            result = number(match.group(1))
 
-        candidate = match.group(1) or match.group(2)
-
-        if re.fullmatch(
-            r"\d{1,3}(\.\d{3})+",
-            candidate
-        ):
-
-            candidate = candidate.replace(".", "")
-
-        n = number(candidate)
-
-        if math.isfinite(n) and n > 0:
-            return n
+            if result > 0:
+                return result
 
     return math.nan
 
 
-def weight_number(value):
-
-    s = norm(value)
-
-    if re.search(r"(?i)(kg|кг|千克|公斤)$", s):
-
-        n = number(re.sub(
-            r"(?i)(kg|кг|千克|公斤)$",
-            "",
-            s
-        ))
-
-        return n * 1000
-
-    return number(value)
-
-
-def count_number(value):
-
-    s = norm(value).casefold()
-
-    match = re.fullmatch(
-        r"(\d+(?:[.,]\d+)?)\s*(k|тыс\.?|万)",
-        s
-    )
-
-    if match:
-
-        multiplier = (
-            10000 if match.group(2) == "万" else 1000
-        )
-
-        return round(
-            float(match.group(1).replace(",", "."))
-            * multiplier
-        )
-
-    s = re.sub(
-        r"\s*(отзывов|отзыва|отзыв|шт\.?)$",
-        "",
-        s
-    )
-
-    return number(s)
-
-
-def ratio(a, b):
-
-    return a / b * 100 if b > 0 else 0.0
-
-
-def digest(value):
-
-    return hashlib.sha256(
-        str(value).encode("utf-8")
-    ).hexdigest()[:20]
-
-
 # ============================================================
-# 08. 影刀原始Excel / CSV 读取引擎
-# 核心：header=None
+# 05. 影刀原始Excel自动读取
 # ============================================================
-
-def clean_matrix(df):
-
-    if df.empty:
-        return pd.DataFrame()
-
-    result = df.copy()
-
-    result = result.loc[
-        result.apply(
-            lambda row: any(txt(v) for v in row),
-            axis=1
-        )
-    ]
-
-    columns = [
-        col for col in result.columns
-        if result[col].map(lambda x: bool(txt(x))).any()
-    ]
-
-    result = result[columns].reset_index(drop=True)
-
-    result.columns = range(len(result.columns))
-
-    return result
-
-
-def excel_sheet_names(content, filename):
-
-    engine = (
-        "xlrd"
-        if filename.lower().endswith(".xls")
-        else "openpyxl"
-    )
-
-    with pd.ExcelFile(
-        io.BytesIO(content),
-        engine=engine
-    ) as workbook:
-
-        return workbook.sheet_names
-
-
-def read_raw(
-    content,
-    filename,
-    sheet_name=0,
-    encoding="自动"
-):
-
-    suffix = Path(filename).suffix.lower()
-
-    if suffix in (".xlsx", ".xlsm", ".xls"):
-
-        engine = (
-            "xlrd" if suffix == ".xls" else "openpyxl"
-        )
-
-        raw = pd.read_excel(
-            io.BytesIO(content),
-            sheet_name=sheet_name,
-            engine=engine,
-            header=None,
-            dtype=object,
-            keep_default_na=False
-        )
-
-        return clean_matrix(raw)
-
-    codecs = (
-        ["utf-8-sig", "gb18030", "cp1251"]
-        if encoding == "自动"
-        else [encoding]
-    )
-
-    if content.startswith((b"\xff\xfe", b"\xfe\xff")):
-
-        codecs.insert(0, "utf-16")
-
-    text = None
-
-    for codec in codecs:
-
-        try:
-
-            candidate = content.decode(codec)
-
-            if "\x00" not in candidate:
-
-                text = candidate
-                break
-
-        except UnicodeError:
-
-            continue
-
-    if text is None:
-
-        raise ValueError(
-            "文件编码无法识别，请选择其他CSV编码。"
-        )
-
-    try:
-
-        delimiter = csv.Sniffer().sniff(
-            text[:10000],
-            delimiters=",;\t|"
-        ).delimiter
-
-    except csv.Error:
-
-        delimiter = max(
-            ["\t", ";", "|", ","],
-            key=lambda x: text.count(x)
-        )
-
-    rows = list(csv.reader(
-        io.StringIO(text),
-        delimiter=delimiter
-    ))
-
-    if not rows:
-        return pd.DataFrame()
-
-    width = max(len(row) for row in rows)
-
-    rows = [
-        row + [""] * (width - len(row))
-        for row in rows
-    ]
-
-    return clean_matrix(pd.DataFrame(rows))
-
-
-# ============================================================
-# 09. 智能字段识别
-# ============================================================
-
-PRODUCT_FIELDS = [
-    "商品名称",
-    "商品编号",
-    "类目",
-    "卢布售价(RUB)",
-    "采购成本(CNY)",
-    "商品重量(g)",
-    "月销量",
-    "评论数",
-    "商品链接",
-    "中文卖点"
-]
-
-EST_FIELDS = {
-    "采购成本(CNY)": "成本来源",
-    "商品重量(g)": "重量来源",
-    "月销量": "销量来源",
-    "评论数": "评论来源"
-}
-
-SOURCES = {
-    "商品名称": "名称来源",
-    "卢布售价(RUB)": "售价来源",
-    **EST_FIELDS
-}
 
 ALIASES = {
+
     "商品名称": [
-        "商品标题", "名称", "标题", "产品名称",
-        "name", "title", "product_name",
-        "Название", "Название товара"
+        "商品名称", "商品标题", "名称",
+        "标题", "title", "name", "Название"
     ],
-    "商品编号": [
-        "SKU", "商品ID", "product_id",
-        "Артикул", "Ozon ID"
-    ],
-    "类目": [
-        "分类", "category", "Категория"
-    ],
+
     "卢布售价(RUB)": [
-        "价格", "售价", "现价", "折后价",
-        "卢布售价", "price", "price_rub",
-        "Цена", "Цена, руб.", "Цена со скидкой"
+        "卢布售价(RUB)", "售价", "价格",
+        "卢布售价", "price", "price_rub", "Цена"
     ],
-    "采购成本(CNY)": [
-        "采购成本", "成本", "采购价",
-        "cost", "cost_cny"
-    ],
-    "商品重量(g)": [
-        "重量", "重量(g)", "商品重量",
-        "weight", "weight_g", "Вес, г"
-    ],
-    "月销量": [
-        "30天销量", "monthly_sales", "sales_30d"
-    ],
-    "评论数": [
-        "评价数", "评论数量", "reviews",
-        "review_count", "Отзывы"
-    ],
+
     "商品链接": [
-        "链接", "网址", "url", "href",
+        "商品链接", "链接", "url",
         "product_url", "Ссылка"
     ],
+
+    "采购成本(CNY)": [
+        "采购成本(CNY)", "采购成本",
+        "采购价", "cost", "cost_cny"
+    ],
+
+    "商品重量(g)": [
+        "商品重量(g)", "重量", "重量(g)",
+        "weight_g", "Вес, г"
+    ],
+
+    "月销量": [
+        "月销量", "monthly_sales", "sales_30d"
+    ],
+
+    "评论数": [
+        "评论数", "评价数", "reviews"
+    ],
+
+    "类目": [
+        "类目", "分类", "category", "Категория"
+    ],
+
+    "自有货号": [
+        "自有货号", "seller_sku", "本店货号"
+    ],
+
+    "自有标题": [
+        "自有标题", "中文标题", "own_title"
+    ],
+
     "中文卖点": [
-        "卖点", "描述", "商品描述",
-        "description", "features", "Описание"
+        "中文卖点", "卖点", "own_description"
+    ],
+
+    "主图链接": [
+        "主图链接", "own_image_url"
+    ],
+
+    "库存": [
+        "库存", "真实库存", "stock"
+    ],
+
+    "品牌": [
+        "品牌", "brand"
+    ],
+
+    "长度(mm)": [
+        "长度(mm)", "包装长度(mm)", "length_mm"
+    ],
+
+    "宽度(mm)": [
+        "宽度(mm)", "包装宽度(mm)", "width_mm"
+    ],
+
+    "高度(mm)": [
+        "高度(mm)", "包装高度(mm)", "height_mm"
+    ],
+
+    "已核实上架资料": [
+        "已核实上架资料", "verified"
     ]
 }
 
 LOOKUP = {
     header_key(alias): field
     for field, aliases in ALIASES.items()
-    for alias in [field] + aliases
+    for alias in aliases
 }
 
 
-def detect_header(raw):
+def read_product_matrix():
+
+    path = PRODUCT_FILE
+
+    # Excel不存在时兼容同目录CSV
+    if not path.exists():
+
+        alternative = BASE_DIR / "ozon_auto_data.csv"
+
+        if alternative.exists():
+            path = alternative
+        else:
+            return pd.DataFrame(), path
+
+    content = stable_read(path)
+
+    if path.suffix.lower() == ".xlsx":
+
+        raw = pd.read_excel(
+            io.BytesIO(content),
+            header=None,
+            dtype=object,
+            engine="openpyxl",
+            keep_default_na=False
+        )
+
+    else:
+
+        text = None
+
+        for encoding in [
+            "utf-8-sig",
+            "gb18030",
+            "cp1251"
+        ]:
+
+            try:
+
+                text = content.decode(encoding)
+                break
+
+            except UnicodeError:
+
+                continue
+
+        if text is None:
+            raise ValueError("CSV编码无法识别。")
+
+        try:
+
+            delimiter = csv.Sniffer().sniff(
+                text[:10000],
+                delimiters=",;\t|"
+            ).delimiter
+
+        except csv.Error:
+
+            delimiter = max(
+                [",", ";", "\t", "|"],
+                key=lambda x: text.count(x)
+            )
+
+        rows = list(csv.reader(
+            io.StringIO(text),
+            delimiter=delimiter
+        ))
+
+        if not rows:
+            return pd.DataFrame(), path
+
+        width = max(map(len, rows))
+
+        raw = pd.DataFrame([
+            row + [""] * (width - len(row))
+            for row in rows
+        ])
 
     if raw.empty:
-        return None
+        return raw, path
+
+    raw = raw.loc[
+        raw.apply(
+            lambda row: any(txt(v) for v in row),
+            axis=1
+        )
+    ].reset_index(drop=True)
+
+    return raw, path
+
+
+def infer_products(raw):
+
+    if raw.empty:
+        return pd.DataFrame()
 
     first = raw.iloc[0].tolist()
 
-    hits = [
-        LOOKUP[header_key(x)]
-        for x in first
-        if header_key(x) in LOOKUP
-    ]
-
-    data_like = any(
-        get_url(x) or math.isfinite(price_number(x))
-        for x in first
-    )
-
-    if len(set(hits)) >= 2 and not data_like:
-        return 0
-
-    if hits and not data_like and len(raw) > 1:
-
-        second = raw.iloc[1].tolist()
-
-        if any(
-            get_url(x) or math.isfinite(price_number(x))
-            for x in second
-        ):
-            return 0
-
-    values = [txt(x) for x in first if txt(x)]
-
-    if values and all(
-        re.fullmatch(
-            r"(column|col|field|列|字段|unnamed)"
-            r"[\s_:\-]*\d+",
-            x,
-            re.IGNORECASE
-        )
-        for x in values
-    ):
-        return 0
-
-    return None
-
-
-def column_stats(series):
-
-    values = [
-        txt(x) for x in series.head(200)
-        if txt(x)
-    ]
-
-    if not values:
-
-        return dict(
-            numeric=0,
-            ruble=0,
-            url=0,
-            product_url=0,
-            language=0,
-            length=0,
-            median=0
-        )
-
-    total = len(values)
-
-    prices = [price_number(x) for x in values]
-
-    nums = [
-        x for x in prices
-        if math.isfinite(x)
-    ]
-
-    urls = [get_url(x) for x in values]
-
-    texts = [
-        x for x in values
-        if re.search(r"[А-Яа-яЁё\u4e00-\u9fff]", x)
-        and not get_url(x)
-        and not has_ruble(x)
-        and not math.isfinite(number(x))
-    ]
-
-    return {
-        "numeric": len(nums) / total,
-        "ruble": sum(
-            has_ruble(x) and math.isfinite(n)
-            for x, n in zip(values, prices)
-        ) / total,
-        "url": sum(bool(x) for x in urls) / total,
-        "product_url": sum(
-            "/product/" in x.lower()
-            for x in urls
-        ) / total,
-        "language": len(texts) / total,
-        "length": (
-            sum(map(len, texts)) / len(texts)
-            if texts else 0
-        ),
-        "median": (
-            float(pd.Series(nums).median())
-            if nums else 0
-        )
+    recognized = {
+        LOOKUP[header_key(value)]
+        for value in first
+        if header_key(value) in LOOKUP
     }
 
-
-def same_price_column(data, a, b):
-
-    x = data[a].map(price_number)
-    y = data[b].map(price_number)
-
-    valid = x.notna() & y.notna()
-
-    if valid.sum() < max(1, len(data) * 0.6):
-        return False
-
-    return bool(
-        (x[valid] - y[valid]).abs().le(0.01).all()
+    first_is_data = any(
+        get_url(v) or math.isfinite(price_number(v))
+        for v in first
     )
 
+    generic_header = bool(first) and all(
+        not txt(v)
+        or re.fullmatch(
+            r"(column|col|field|列|字段)\s*\d+",
+            txt(v),
+            flags=re.I
+        )
+        for v in first
+    )
 
-def infer_columns(raw, mode="自动识别"):
-
-    if raw.empty:
-        return raw, {}, {}, None
-
-    if mode == "没有表头":
-
-        head = None
-
-    elif mode == "第一行是表头":
-
-        head = 0
-
-    else:
-
-        head = detect_header(raw)
-
-    if head is None:
-
-        data = raw.copy()
-        headers = [""] * len(raw.columns)
-
-    else:
-
-        headers = raw.iloc[head].tolist()
-        data = raw.iloc[head + 1:].copy()
-
-    data = data.reset_index(drop=True)
+    has_header = (
+        (len(recognized) >= 2 and not first_is_data)
+        or generic_header
+    )
 
     mapping = {}
-    methods = {}
 
-    # 已知字段优先，重复字段取第一列
-    for col, name in zip(data.columns, headers):
+    if has_header:
 
-        field = LOOKUP.get(header_key(name))
+        data = raw.iloc[1:].reset_index(drop=True)
 
-        if field and field not in mapping:
+        for col, value in zip(raw.columns, first):
 
-            mapping[field] = col
-            methods[field] = "原表字段"
+            field = LOOKUP.get(header_key(value))
 
-    stats = {
-        col: column_stats(data[col])
-        for col in data.columns
-    }
+            if field and field not in mapping:
+                mapping[field] = col
+
+    else:
+
+        data = raw.copy().reset_index(drop=True)
+
+    if data.empty:
+        return pd.DataFrame()
+
+    stats = {}
+
+    for col in data.columns:
+
+        values = [
+            txt(x)
+            for x in data[col].head(200)
+            if txt(x)
+        ]
+
+        total = max(len(values), 1)
+
+        prices = [
+            price_number(x)
+            for x in values
+        ]
+
+        nums = [
+            n for n in prices
+            if math.isfinite(n)
+        ]
+
+        urls = [
+            get_url(x)
+            for x in values
+        ]
+
+        words = [
+            x for x in values
+            if re.search(
+                r"[А-Яа-яЁё\u4e00-\u9fff]",
+                x
+            )
+            and not get_url(x)
+            and not math.isfinite(price_number(x))
+        ]
+
+        stats[col] = {
+            "ruble": sum(
+                bool(re.search(
+                    r"₽|RUB|руб\.?",
+                    x,
+                    flags=re.I
+                ))
+                for x in values
+            ) / total,
+
+            "numeric": len(nums) / total,
+
+            "median": (
+                float(pd.Series(nums).median())
+                if nums else 0
+            ),
+
+            "url": sum(bool(x) for x in urls) / total,
+
+            "product_url": sum(
+                "/product/" in x.lower()
+                for x in urls
+            ) / total,
+
+            "text": len(words) / total,
+
+            "length": (
+                sum(map(len, words)) / len(words)
+                if words else 0
+            )
+        }
 
     def available():
 
@@ -1566,33 +806,28 @@ def infer_columns(raw, mode="自动识别"):
             if col not in mapping.values()
         ]
 
-    # 自动识别商品URL
+    # 自动识别商品链接
     if "商品链接" not in mapping:
 
-        links = [
+        candidates = [
             col for col in available()
             if stats[col]["url"] > 0
         ]
 
-        if links:
+        if candidates:
 
-            best = max(
-                links,
+            mapping["商品链接"] = max(
+                candidates,
                 key=lambda c:
                 stats[c]["product_url"] * 5
                 + stats[c]["url"]
             )
 
-            mapping["商品链接"] = best
-            methods["商品链接"] = "网址识别"
-
-    # 自动识别卢布价格列
+    # 自动识别售价，重复价格优先第一列
     if "卢布售价(RUB)" not in mapping:
 
-        candidates = available()
-
         ruble_cols = [
-            col for col in candidates
+            col for col in available()
             if stats[col]["ruble"] > 0
         ]
 
@@ -1600,27 +835,35 @@ def infer_columns(raw, mode="自动识别"):
 
             best = ruble_cols[0]
 
-            # 相同价格列只保留第一列
-            for col in candidates:
+            # 如果前方纯数字列与卢布价格列相同，
+            # 则使用更靠左的纯数字列
+            reference = data[best].map(price_number)
+
+            for col in available():
 
                 if col >= best:
                     break
 
+                other = data[col].map(price_number)
+
+                mask = reference.notna() & other.notna()
+
                 if (
-                    stats[col]["numeric"] >= 0.6
-                    and same_price_column(data, col, best)
+                    mask.sum() >= max(1, len(data) * 0.6)
+                    and (
+                        reference[mask] - other[mask]
+                    ).abs().le(0.01).all()
                 ):
 
                     best = col
                     break
 
             mapping["卢布售价(RUB)"] = best
-            methods["卢布售价(RUB)"] = "第一价格列识别"
 
         else:
 
             numeric_cols = [
-                col for col in candidates
+                col for col in available()
                 if stats[col]["numeric"] >= 0.6
                 and 10 <= stats[col]["median"] <= 1000000
             ]
@@ -1628,751 +871,1085 @@ def infer_columns(raw, mode="自动识别"):
             if numeric_cols:
 
                 mapping["卢布售价(RUB)"] = numeric_cols[0]
-                methods["卢布售价(RUB)"] = "纯数字价格推断"
 
-    # 自动识别中文/俄语长文本名称
+    # 自动识别中文、俄语商品标题
     if "商品名称" not in mapping:
 
-        names = [
+        candidates = [
             col for col in available()
-            if stats[col]["language"] > 0
+            if stats[col]["text"] > 0
         ]
 
-        if names:
+        if candidates:
 
-            best = max(
-                names,
+            mapping["商品名称"] = max(
+                candidates,
                 key=lambda c:
-                stats[c]["language"] * 5
+                stats[c]["text"] * 5
                 + min(stats[c]["length"], 150) / 20
             )
 
-            mapping["商品名称"] = best
-            methods["商品名称"] = "长文本推断"
+    result = pd.DataFrame(
+        index=range(len(data))
+    )
 
-    return data, mapping, methods, head
-
-
-# ============================================================
-# 10. 缺失字段自动补全
-# ============================================================
-
-def prepare_products(raw):
-
-    df = raw.copy().reset_index(drop=True)
-
-    for field in PRODUCT_FIELDS:
-
-        if field not in df.columns:
-            df[field] = ""
-
-    for source in SOURCES.values():
-
-        if source not in df.columns:
-            df[source] = "历史数据-待核实"
-
-    if "导入日期" not in df.columns:
-        df["导入日期"] = ""
-
-    if "导入序号" not in df.columns:
-        df["导入序号"] = range(1, len(df) + 1)
-
-    text_columns = [
-        "商品名称", "商品编号",
-        "类目", "中文卖点", "导入日期"
-    ]
-
-    for field in text_columns:
-        df[field] = df[field].map(txt)
-
-    df["商品链接"] = df["商品链接"].map(get_url)
-
-    parsers = {
-        "卢布售价(RUB)": price_number,
-        "采购成本(CNY)": number,
-        "商品重量(g)": weight_number,
-        "月销量": count_number,
-        "评论数": count_number
-    }
-
-    for field, parser in parsers.items():
-
-        df[field] = pd.to_numeric(
-            df[field].map(parser),
-            errors="coerce"
-        ).astype(float)
-
-    for idx in df.index:
-
-        name = df.at[idx, "商品名称"]
-
-        if (
-            not name
-            or name.startswith("待补商品名称-")
-            or get_url(name)
-            or math.isfinite(number(name))
-        ):
-
-            df.at[idx, "商品名称"] = (
-                f"待补商品名称-{idx + 1}"
-            )
-
-            df.at[idx, "名称来源"] = "待补全"
-
-        price = df.at[idx, "卢布售价(RUB)"]
-
-        valid_price = (
-            math.isfinite(price)
-            and price > 0
-        )
-
-        if not valid_price:
-
-            df.at[idx, "卢布售价(RUB)"] = math.nan
-            df.at[idx, "售价来源"] = "待补全"
-
-        defaults = {
-            "采购成本(CNY)": (
-                round(
-                    price / exchange_rate * cost_ratio / 100,
-                    2
-                )
-                if valid_price
-                else math.nan
-            ),
-            "商品重量(g)": default_weight,
-            "月销量": default_sales,
-            "评论数": default_reviews
-        }
-
-        for field, source in EST_FIELDS.items():
-
-            value = df.at[idx, field]
-
-            invalid = (
-                not math.isfinite(value)
-                or value < 0
-                or (
-                    field == "商品重量(g)"
-                    and value <= 0
-                )
-                or (
-                    field in ("月销量", "评论数")
-                    and value % 1 != 0
-                )
-            )
-
-            if (
-                invalid
-                or df.at[idx, source] == "自动估算"
-            ):
-
-                df.at[idx, field] = defaults[field]
-                df.at[idx, source] = "自动估算"
-
-    return df[
-        PRODUCT_FIELDS
-        + list(SOURCES.values())
-        + ["导入日期", "导入序号"]
-    ]
-
-
-def convert_products(data, mapping, methods):
-
-    df = pd.DataFrame(index=range(len(data)))
-
-    for field in PRODUCT_FIELDS:
+    for field in ALIASES:
 
         col = mapping.get(field)
 
-        df[field] = (
+        result[field] = (
             data[col].tolist()
-            if col is not None and col in data.columns
+            if col is not None
             else ""
         )
 
-    for field, source in SOURCES.items():
+    # 保留官方类目模板需要的其他原始属性
+    if has_header:
 
-        df[source] = methods.get(
-            field,
-            "自动估算"
-            if field in EST_FIELDS
-            else "待补全"
-        )
+        for col, name in zip(raw.columns, first):
 
-    df["导入日期"] = date.today().isoformat()
-    df["导入序号"] = range(1, len(df) + 1)
+            name = txt(name)
 
-    return prepare_products(df)
+            if name and name not in result.columns:
+                result[name] = data[col].tolist()
 
-
-def product_id(row):
-
-    sku = txt(row.get("商品编号"))
-
-    link = txt(row.get("商品链接"))
-
-    if sku:
-
-        identity = "id:" + sku
-
-    elif valid_url(link):
-
-        u = urlsplit(link)
-
-        identity = (
-            "url:"
-            + u.hostname.lower()
-            + u.path.rstrip("/")
-            + ("?" + u.query if u.query else "")
-        )
-
-    else:
-
-        identity = (
-            txt(row.get("商品名称"))
-            + "|"
-            + txt(row.get("类目"))
-        )
-
-    return digest(identity)
+    return result
 
 
 # ============================================================
-# 11. 利润核算与选品评分
+# 06. 自动利润核算
 # ============================================================
 
-def shipping(weight):
+def shipping(weight, cfg):
 
-    return first_fee + weight / 100 * extra_fee
+    return (
+        cfg["first_fee"]
+        + weight / 100 * cfg["extra_fee"]
+    )
 
 
-def unit_profit(price, cost, weight):
+def profit_calc(price, cost, weight, cfg):
 
-    values = [price, cost, weight]
+    if not all(
+        math.isfinite(x)
+        for x in [price, cost, weight]
+    ):
 
-    if not all(math.isfinite(float(x)) for x in values):
         return math.nan, math.nan
 
     if price <= 0 or cost < 0 or weight <= 0:
         return math.nan, math.nan
 
-    revenue = price / exchange_rate
+    revenue = price / cfg["exchange_rate"]
 
-    fee = revenue * (commission + withdrawal) / 100
+    fees = revenue * (
+        cfg["commission"] + cfg["withdrawal"]
+    ) / 100
 
     profit = (
         revenue
         - cost
-        - fee
-        - shipping(weight)
-        - other_fee
+        - fees
+        - shipping(weight, cfg)
+        - cfg["other_fee"]
     )
 
     return profit, profit / revenue * 100
 
 
-def floor_price(cost, weight, margin=0):
+def target_price(cost, weight, cfg):
 
     denominator = (
         1
-        - commission / 100
-        - withdrawal / 100
-        - margin / 100
+        - cfg["commission"] / 100
+        - cfg["withdrawal"] / 100
+        - cfg["target_margin"] / 100
     )
 
     if denominator <= 0:
         return None
 
-    fixed = cost + shipping(weight) + other_fee
+    fixed = (
+        cost
+        + shipping(weight, cfg)
+        + cfg["other_fee"]
+    )
 
     return max(
         1,
-        math.ceil(fixed / denominator * exchange_rate)
+        math.ceil(
+            fixed / denominator
+            * cfg["exchange_rate"]
+        )
     )
 
 
-def price_plan(cost, weight):
+def analyze_products(raw, cfg):
 
-    floor = floor_price(cost, weight, target_margin)
+    if raw.empty:
+        return pd.DataFrame()
 
-    if floor is None:
+    result = []
 
-        raise ValueError(
-            "目标利润率、佣金及汇损合计过高。"
+    for _, row in raw.iterrows():
+
+        item = row.to_dict()
+
+        name = txt(row.get("商品名称"))
+        price = price_number(row.get("卢布售价(RUB)"))
+        link = get_url(row.get("商品链接"))
+
+        cost = number(row.get("采购成本(CNY)"))
+        weight = number(row.get("商品重量(g)"))
+
+        sales = number(row.get("月销量"))
+        reviews = number(row.get("评论数"))
+
+        actual_cost = math.isfinite(cost) and cost >= 0
+
+        actual_weight = (
+            math.isfinite(weight)
+            and weight > 0
         )
 
-    regular = math.ceil(
-        floor / (1 - discount_rate / 100)
-    )
+        estimates = []
 
-    promo = max(
-        floor,
-        math.ceil(regular * (1 - discount_rate / 100))
-    )
+        if not actual_cost:
 
-    return {
-        "目标定价(RUB)": float(regular),
-        "活动价(RUB)": float(promo),
-        "划线原价(RUB)": float(
-            regular if regular > promo else 0
-        ),
-        "确认划线价真实": False,
-        "上架表已生成": False
-    }
+            cost = (
+                round(
+                    price / cfg["exchange_rate"]
+                    * cfg["cost_ratio"] / 100,
+                    2
+                )
+                if math.isfinite(price)
+                else math.nan
+            )
 
+            estimates.append("采购成本")
 
-def analyze_products(raw):
+        if not actual_weight:
 
-    if raw is None or raw.empty:
-        return pd.DataFrame(), pd.DataFrame()
+            weight = cfg["default_weight"]
+            estimates.append("重量")
 
-    df = prepare_products(raw)
+        if not math.isfinite(sales) or sales < 0:
 
-    df["估算项数量"] = sum(
-        df[source].eq("自动估算").astype(int)
-        for source in EST_FIELDS.values()
-    )
+            sales = cfg["default_sales"]
+            estimates.append("月销量")
 
-    df["数据可靠性"] = df.apply(
-        lambda row:
-        f"含{row['估算项数量']}项估算"
-        if row["估算项数量"] > 0
-        else "原表或人工数据-待核实",
-        axis=1
-    )
+        if not math.isfinite(reviews) or reviews < 0:
 
-    valid = (
-        df["卢布售价(RUB)"].notna()
-        & df["采购成本(CNY)"].notna()
-        & df["名称来源"].ne("待补全")
-    )
+            reviews = cfg["default_reviews"]
+            estimates.append("评论数")
 
-    pending = df.loc[~valid].copy()
-    result = df.loc[valid].copy()
+        profit, margin = profit_calc(
+            price,
+            cost,
+            weight,
+            cfg
+        )
 
-    if result.empty:
-        return result, pending
+        qualified = (
+            bool(name)
+            and math.isfinite(profit)
+            and profit >= cfg["min_profit"]
+            and margin >= cfg["min_margin"]
+        )
 
-    result["商品ID"] = result.apply(
-        product_id,
-        axis=1
-    )
+        sku = txt(row.get("自有货号"))
 
-    result = result.drop_duplicates(
+        # 商品链接仅作为选品来源，不直接作为主图
+        identity = (
+            sku
+            or (
+                urlsplit(link).netloc
+                + urlsplit(link).path
+                if valid_url(link)
+                else name
+            )
+        )
+
+        item.update({
+            "商品ID": digest(identity)[:20],
+            "商品名称": name,
+            "商品链接": link,
+            "卢布售价(RUB)": price,
+            "采购成本(CNY)": cost,
+            "商品重量(g)": weight,
+            "月销量": sales,
+            "评论数": reviews,
+            "跨境运费(CNY)": shipping(weight, cfg),
+            "预估净利润(CNY)": round(profit, 2),
+            "净利率(%)": round(margin, 2),
+            "建议售价(RUB)": (
+                target_price(cost, weight, cfg)
+                if math.isfinite(cost)
+                else None
+            ),
+            "利润达标": qualified,
+            "成本重量已核实": (
+                actual_cost
+                and actual_weight
+                and confirmed(
+                    row.get("已核实上架资料")
+                )
+            ),
+            "估算字段": "、".join(estimates),
+            "数据说明": (
+                "包含默认估算"
+                if estimates
+                else "原表数据"
+            )
+        })
+
+        result.append(item)
+
+    df = pd.DataFrame(result)
+
+    return df.drop_duplicates(
         "商品ID"
+    ).sort_values(
+        "预估净利润(CNY)",
+        ascending=False,
+        na_position="last"
     ).reset_index(drop=True)
 
-    result["人民币售价(CNY)"] = (
-        result["卢布售价(RUB)"] / exchange_rate
-    )
-
-    result["平台佣金(CNY)"] = (
-        result["人民币售价(CNY)"] * commission / 100
-    )
-
-    result["提现汇损(CNY)"] = (
-        result["人民币售价(CNY)"] * withdrawal / 100
-    )
-
-    result["跨境运费(CNY)"] = (
-        first_fee
-        + result["商品重量(g)"] / 100 * extra_fee
-    )
-
-    result["单件净利润(CNY)"] = (
-        result["人民币售价(CNY)"]
-        - result["采购成本(CNY)"]
-        - result["平台佣金(CNY)"]
-        - result["提现汇损(CNY)"]
-        - result["跨境运费(CNY)"]
-        - other_fee
-    )
-
-    result["净利率(%)"] = (
-        result["单件净利润(CNY)"]
-        / result["人民币售价(CNY)"]
-        * 100
-    )
-
-    result["保本价(RUB)"] = result.apply(
-        lambda row: floor_price(
-            row["采购成本(CNY)"],
-            row["商品重量(g)"]
-        ),
-        axis=1
-    )
-
-    result["目标利润最低价(RUB)"] = result.apply(
-        lambda row: floor_price(
-            row["采购成本(CNY)"],
-            row["商品重量(g)"],
-            target_margin
-        ),
-        axis=1
-    )
-
-    # 销量40分、低评论25分、净利率35分
-    max_sales_value = result["月销量"].max()
-
-    sales_score = (
-        result["月销量"].map(math.log1p)
-        / math.log1p(max_sales_value) * 40
-        if max_sales_value > 0
-        else result["月销量"] * 0
-    )
-
-    review_score = (
-        100 / (100 + result["评论数"]) * 25
-    )
-
-    margin_score = (
-        result["净利率(%)"]
-        .clip(0, 100) / 100 * 35
-    )
-
-    result["推荐指数"] = (
-        sales_score + review_score + margin_score
-    ).clip(0, 100)
-
-    result["推荐等级"] = result["推荐指数"].map(
-        lambda x:
-        "S级" if x >= 80
-        else "A级" if x >= 65
-        else "B级" if x >= 50
-        else "C级"
-    )
-
-    result.loc[
-        result["单件净利润(CNY)"] <= 0,
-        "推荐等级"
-    ] = "D级"
-
-    return (
-        result.sort_values(
-            "推荐指数",
-            ascending=False
-        ).reset_index(drop=True),
-        pending
-    )
-
-
-def select_products(df):
-
-    if df.empty:
-        return df
-
-    mask = (
-        (df["单件净利润(CNY)"] >= min_profit)
-        & (df["净利率(%)"] >= min_margin)
-        & (df["月销量"] >= min_sales)
-        & (df["评论数"] <= max_reviews)
-    )
-
-    if not allow_estimates:
-
-        mask &= df["估算项数量"].eq(0)
-
-    return df.loc[mask].reset_index(drop=True)
-
 
 # ============================================================
-# 12. 待上架商品库
+# 07. 自动俄语翻译与本地缓存
+#
+# 独立子进程执行翻译，设置超时，
+# 防止网络故障导致ERP一直卡住。
 # ============================================================
 
-POOL_DEFAULTS = {
-    "货号": "",
-    "中文商品名称": "",
-    "中文卖点": "",
-    "类目": "",
-    "俄语标题": "",
-    "俄语描述": "",
-    "采购成本(CNY)": 0.0,
-    "商品重量(g)": 400.0,
-    "市场参考售价(RUB)": 0.0,
-    "目标定价(RUB)": 0.0,
-    "活动价(RUB)": 0.0,
-    "划线原价(RUB)": 0.0,
-    "库存数量": 0,
-    "主图链接": "",
-    "发货仓库": "",
-    "确认划线价真实": False,
-    "已核对成本重量": False,
-    "来源商品链接": "",
-    "推荐指数": 0.0,
-    "数据可靠性": "待核实",
-    "翻译状态": "待翻译",
-    "上架表已生成": False
-}
+def translate_subprocess():
 
+    from deep_translator import GoogleTranslator
 
-def load_pool():
-
-    with db() as conn:
-
-        rows = conn.execute("""
-            SELECT product_id, payload
-            FROM listing_pool
-            ORDER BY created_at, product_id
-        """).fetchall()
-
-    data = []
-
-    for pid, payload in rows:
-
-        row = json.loads(payload)
-        row["商品ID"] = pid
-        data.append(row)
-
-    df = pd.DataFrame(data)
-
-    if df.empty:
-        return df
-
-    for field, default in POOL_DEFAULTS.items():
-
-        if field not in df.columns:
-
-            df[field] = default
-
-        else:
-
-            df[field] = df[field].fillna(default)
-
-    return df
-
-
-def new_pool_record(row):
-
-    pid = row["商品ID"]
-
-    result = POOL_DEFAULTS.copy()
-
-    result.update({
-        "商品ID": pid,
-        "货号": "OZ-" + pid[:14].upper(),
-        "中文商品名称": row["商品名称"],
-        "中文卖点": row["中文卖点"],
-        "类目": row["类目"],
-        "采购成本(CNY)": float(
-            row["采购成本(CNY)"]
-        ),
-        "商品重量(g)": float(
-            row["商品重量(g)"]
-        ),
-        "市场参考售价(RUB)": float(
-            row["卢布售价(RUB)"]
-        ),
-        "目标定价(RUB)": float(
-            row["卢布售价(RUB)"]
-        ),
-        "活动价(RUB)": float(
-            row["卢布售价(RUB)"]
-        ),
-        "来源商品链接": row["商品链接"],
-        "推荐指数": float(row["推荐指数"]),
-        "数据可靠性": row["数据可靠性"]
-    })
-
-    try:
-
-        result.update(price_plan(
-            result["采购成本(CNY)"],
-            result["商品重量(g)"]
-        ))
-
-    except ValueError:
-        pass
-
-    return result
-
-
-def add_pool(df):
-
-    count = 0
-
-    with db() as conn:
-
-        for _, row in df.iterrows():
-
-            item = new_pool_record(row)
-
-            cursor = conn.execute("""
-                INSERT OR IGNORE INTO listing_pool
-                (product_id, payload)
-                VALUES (?, ?)
-            """, (
-                item["商品ID"],
-                json.dumps(
-                    item,
-                    ensure_ascii=False,
-                    allow_nan=False
-                )
-            ))
-
-            count += cursor.rowcount
-
-    return count
-
-
-def update_pool(df):
-
-    with db() as conn:
-
-        for row in records(df):
-
-            conn.execute("""
-                UPDATE listing_pool
-                SET payload = ?,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE product_id = ?
-            """, (
-                json.dumps(row, ensure_ascii=False),
-                row["商品ID"]
-            ))
-
-
-def delete_pool(ids):
-
-    with db() as conn:
-
-        conn.executemany("""
-            DELETE FROM listing_pool
-            WHERE product_id = ?
-        """, [(x,) for x in ids])
-
-
-def validate_pool(df):
-
-    result = df.copy()
-
-    numeric = [
-        "采购成本(CNY)",
-        "商品重量(g)",
-        "目标定价(RUB)",
-        "活动价(RUB)",
-        "划线原价(RUB)",
-        "库存数量"
-    ]
-
-    for field in numeric:
-
-        result[field] = result[field].map(number)
-
-    if result[numeric].isna().any().any():
-
-        raise ValueError("存在无效数字，请核对商品资料。")
-
-    if (
-        (result["采购成本(CNY)"] < 0).any()
-        or (result["商品重量(g)"] <= 0).any()
-        or (result["目标定价(RUB)"] <= 0).any()
-        or (result["活动价(RUB)"] <= 0).any()
-        or (result["划线原价(RUB)"] < 0).any()
-        or (result["库存数量"] < 0).any()
-        or (result["库存数量"] % 1 != 0).any()
-    ):
-
-        raise ValueError("请检查价格、成本、重量及库存。")
-
-    if (
-        result["活动价(RUB)"]
-        > result["目标定价(RUB)"]
-    ).any():
-
-        raise ValueError("活动价不能高于日常售价。")
-
-    result["货号"] = result["货号"].map(txt)
-
-    if (
-        result["货号"].eq("").any()
-        or result["货号"].duplicated().any()
-    ):
-
-        raise ValueError("货号不能为空或重复。")
-
-    result["库存数量"] = result["库存数量"].astype(int)
-
-    return result
-
-
-# ============================================================
-# 13. 免费 GoogleTranslator 翻译模块
-# 无需API Key，联网失败自动容错
-# ============================================================
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def translate_cached(text, source, target):
+    request = json.loads(
+        sys.stdin.read()
+    )
 
     result = GoogleTranslator(
-        source=source,
-        target=target
-    ).translate(text)
+        source=request["source"],
+        target=request["target"]
+    ).translate(
+        text=request["text"]
+    )
 
-    if not result or not result.strip():
-        raise ValueError("翻译结果为空")
-
-    return result
-
-
-def translate_text(text, source, target):
-
-    text = txt(text)
-
-    if not text:
-        return "", False
-
-    # 原文本已是纯俄语时直接保留
-    if (
-        target == "ru"
-        and re.search(r"[А-Яа-яЁё]", text)
-        and not re.search(r"[\u4e00-\u9fff]", text)
-    ):
-
-        return text, True
-
-    if len(text) > 4500:
-
-        return "文本过长，请分段翻译。", False
-
-    try:
-
-        result = translate_cached(
-            text,
-            source,
-            target
-        )
-
-        return result, True
-
-    except Exception:
-
-        return "翻译服务暂不可用，请稍后重试。", False
+    print(json.dumps(
+        {"result": result},
+        ensure_ascii=False
+    ))
 
 
-def russian_polite(text):
+def cached_translation(text, execute=False):
 
     text = txt(text)
 
     if not text:
         return ""
 
-    if not re.match(
-        r"^(Здравствуйте|Добрый день|Добрый вечер|Доброе утро)",
-        text,
-        re.IGNORECASE
+    # 原文已经是俄语时直接返回
+    if (
+        re.search(r"[А-Яа-яЁё]", text)
+        and not re.search(r"[\u4e00-\u9fff]", text)
     ):
 
-        text = "Здравствуйте! " + text
+        return text
 
-    return text
+    if len(text) > 4500:
+        return ""
+
+    key = digest("zh-CN|ru|" + text)
+
+    with db() as conn:
+
+        conn.execute("BEGIN IMMEDIATE")
+
+        row = conn.execute("""
+            SELECT result, status, updated_at
+            FROM v7_translations
+            WHERE cache_key = ?
+        """, (key,)).fetchone()
+
+        if row and row[1] == "success":
+
+            return row[0]
+
+        if not execute:
+            return ""
+
+        # 正在翻译：120秒内不重复执行
+        if (
+            row
+            and row[1] == "running"
+            and time.time() - row[2] < 120
+        ):
+
+            return ""
+
+        # 网络失败后等待10分钟再重试
+        if (
+            row
+            and row[1] == "failed"
+            and time.time() - row[2] < 600
+        ):
+
+            return ""
+
+        conn.execute("""
+            INSERT INTO v7_translations
+            (cache_key, result, status, updated_at)
+            VALUES (?, '', 'running', ?)
+
+            ON CONFLICT(cache_key)
+            DO UPDATE SET
+                status = 'running',
+                updated_at = excluded.updated_at
+        """, (
+            key,
+            time.time()
+        ))
+
+    try:
+
+        request = json.dumps({
+            "source": "zh-CN",
+            "target": "ru",
+            "text": text
+        }, ensure_ascii=False)
+
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        process = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--translate"
+            ],
+            input=request,
+            capture_output=True,
+            encoding="utf-8",
+            env=env,
+            timeout=20,
+            check=True
+        )
+
+        result = txt(
+            json.loads(process.stdout)["result"]
+        )
+
+        if not result:
+            raise ValueError("翻译为空")
+
+        if re.search(r"[\u4e00-\u9fff]", result):
+            raise ValueError("翻译结果含未处理中文")
+
+        status = "success"
+
+    except Exception:
+
+        result = ""
+        status = "failed"
+
+    with db() as conn:
+
+        conn.execute("""
+            UPDATE v7_translations
+            SET result = ?,
+                status = ?,
+                updated_at = ?
+            WHERE cache_key = ?
+        """, (
+            result,
+            status,
+            time.time(),
+            key
+        ))
+
+    return result
+
+
+def translate_qualified(products, cfg):
+
+    if products.empty:
+        return
+
+    if not cfg["translation_enabled"]:
+        return
+
+    candidates = products[
+        products["利润达标"]
+    ]
+
+    completed = 0
+
+    for _, row in candidates.iterrows():
+
+        title = (
+            txt(row.get("自有标题"))
+            or txt(row.get("商品名称"))
+        )
+
+        features = txt(row.get("中文卖点"))
+
+        for text in [title, features]:
+
+            if not text:
+                continue
+
+            if cached_translation(text):
+                continue
+
+            cached_translation(
+                text,
+                execute=True
+            )
+
+            completed += 1
+
+            if completed >= cfg["translations_per_cycle"]:
+                return
+
+
+def attach_translations(products):
+
+    if products.empty:
+        return products
+
+    result = products.copy()
+
+    result["俄语标题"] = result.apply(
+        lambda row: cached_translation(
+            txt(row.get("自有标题"))
+            or txt(row.get("商品名称"))
+        ),
+        axis=1
+    )
+
+    result["俄语描述"] = result[
+        "中文卖点"
+    ].map(cached_translation)
+
+    result["翻译状态"] = result.apply(
+        lambda row:
+        "已完成"
+        if row["俄语标题"] and row["俄语描述"]
+        else "标题已完成，卖点待补"
+        if row["俄语标题"]
+        else "待翻译或网络重试",
+        axis=1
+    )
+
+    return result
 
 
 # ============================================================
-# 14. Excel导出引擎
+# 08. 店铺监控JSON兼容读取
 # ============================================================
 
-def excel_bytes(sheets):
+def load_monitor():
+
+    data = read_json(
+        MONITOR_FILE,
+        {}
+    )
+
+    if not isinstance(data, dict):
+
+        raise ValueError(
+            "store_monitor.json 根节点必须为JSON对象。"
+        )
+
+    return data
+
+
+def get_list(data, *keys):
+
+    for key in keys:
+
+        value = data.get(key)
+
+        if isinstance(value, list):
+
+            return [
+                item for item in value
+                if isinstance(item, dict)
+            ]
+
+    return []
+
+
+def pick(item, *keys, default=None):
+
+    for key in keys:
+
+        if key in item:
+
+            value = item[key]
+
+            if value is not None and txt(value):
+                return value
+
+    return default
+
+
+# ============================================================
+# 09. 店铺问题自动诊断
+# ============================================================
+
+def diagnose_store(monitor, cfg):
+
+    products = get_list(
+        monitor,
+        "products",
+        "商品",
+        "商品表现"
+    )
+
+    issues = []
+
+    for item in products:
+
+        name = txt(pick(
+            item,
+            "name",
+            "title",
+            "商品名称",
+            default="未命名商品"
+        ))
+
+        sku = txt(pick(
+            item,
+            "sku",
+            "offer_id",
+            "货号"
+        ))
+
+        exposure = number(pick(
+            item,
+            "impressions",
+            "曝光量",
+            "exposure"
+        ))
+
+        clicks = number(pick(
+            item,
+            "clicks",
+            "点击量"
+        ))
+
+        orders = number(pick(
+            item,
+            "orders",
+            "订单量"
+        ))
+
+        stock = number(pick(
+            item,
+            "stock",
+            "库存"
+        ))
+
+        price = price_number(pick(
+            item,
+            "price_rub",
+            "售价",
+            "卢布售价(RUB)"
+        ))
+
+        cost = number(pick(
+            item,
+            "cost_cny",
+            "采购成本(CNY)"
+        ))
+
+        weight = number(pick(
+            item,
+            "weight_g",
+            "商品重量(g)"
+        ))
+
+        verified_cost = confirmed(pick(
+            item,
+            "cost_verified",
+            "成本重量已核实",
+            default=False
+        ))
+
+        def add(level, issue, advice, new_price=None):
+
+            issues.append({
+                "优先级": level,
+                "货号": sku,
+                "商品名称": name,
+                "当前问题": issue,
+                "曝光量": exposure,
+                "库存": stock,
+                "当前售价(RUB)": price,
+                "建议测试价(RUB)": new_price,
+                "处理建议": advice
+            })
+
+        # 缺货检查
+        if math.isfinite(stock) and stock == 0:
+
+            add(
+                "P0",
+                "商品缺货",
+                "核实实际库存和仓库后补充可售库存。"
+            )
+
+            # 缺货时优先恢复可售，不生成降价建议
+            continue
+
+        # 零曝光优先排查物流与商品状态
+        if exposure == 0:
+
+            add(
+                "P0",
+                "零曝光",
+                "优先检查审核、库存、物流配送区域、"
+                "商品可售状态及搜索收录。"
+            )
+
+            continue
+
+        # 曝光低于50：候选10%降价测试
+        if math.isfinite(exposure) and 0 < exposure < 50:
+
+            proposed = None
+
+            advice = (
+                "先检查标题、物流时效及可售状态；"
+                "若商品可正常购买且统计周期足够，"
+                "可测试10%降价。"
+            )
+
+            if (
+                verified_cost
+                and math.isfinite(price)
+                and math.isfinite(cost)
+                and math.isfinite(weight)
+                and cost >= 0
+                and weight > 0
+            ):
+
+                floor = target_price(
+                    cost,
+                    weight,
+                    cfg
+                )
+
+                if floor is not None:
+
+                    candidate = max(
+                        floor,
+                        math.ceil(price * 0.9)
+                    )
+
+                    if candidate < price:
+
+                        proposed = candidate
+
+                        advice += (
+                            f" 利润保护后建议售价"
+                            f"{candidate}卢布。"
+                        )
+
+                    else:
+
+                        advice += (
+                            " 当前无目标利润降价空间。"
+                        )
+
+            else:
+
+                advice += (
+                    " 缺少已核实成本，"
+                    "暂不生成实际改价金额。"
+                )
+
+            add(
+                "P1",
+                "曝光低于50",
+                advice,
+                proposed
+            )
+
+        # 高曝光低点击
+        if (
+            math.isfinite(exposure)
+            and exposure >= 1000
+            and math.isfinite(clicks)
+            and 0 <= clicks <= exposure
+            and clicks / exposure < 0.015
+        ):
+
+            add(
+                "P1",
+                "高曝光低点击",
+                "优化主图、核心标题及同规格商品价格。"
+            )
+
+        # 高点击低转化
+        if (
+            math.isfinite(clicks)
+            and clicks >= 30
+            and math.isfinite(orders)
+            and 0 <= orders <= clicks
+            and orders / clicks < 0.02
+        ):
+
+            add(
+                "P1",
+                "高点击低转化",
+                "检查详情页、商品尺寸、物流时效和优惠策略。"
+            )
+
+    result = pd.DataFrame(issues)
+
+    if not result.empty:
+
+        result = result.sort_values(
+            "优先级"
+        ).reset_index(drop=True)
+
+    return result
+
+
+# ============================================================
+# 10. 自动生成俄语客服回复
+# 不需要将买家隐私发送给外部翻译服务
+# ============================================================
+
+SERVICE_RULES = [
+
+    (
+        "退款进度",
+        ["когда вернут деньги", "деньги не вернули"],
+        "Здравствуйте! Актуальный статус возврата средств "
+        "можно проверить в заказе Ozon. "
+        "Спасибо за Ваше терпение."
+    ),
+
+    (
+        "退款申请",
+        ["вернуть деньги", "возврат денег", "退款"],
+        "Здравствуйте! Пожалуйста, оформите обращение "
+        "по возврату средств через Ваш заказ на Ozon."
+    ),
+
+    (
+        "退货申请",
+        ["вернуть товар", "возврат товара", "退货"],
+        "Здравствуйте! Для оформления возврата откройте "
+        "соответствующий заказ и следуйте инструкциям Ozon."
+    ),
+
+    (
+        "物流催促",
+        ["где мой заказ", "когда придет", "срок доставки",
+         "задержка", "долго", "物流"],
+        "Здравствуйте! Нам жаль, что Вам приходится ждать. "
+        "Актуальный статус доставки можно проверить "
+        "в разделе заказов Ozon. "
+        "Спасибо за Ваше терпение."
+    ),
+
+    (
+        "催促发货",
+        ["когда отправите", "не отправили", "催发货"],
+        "Здравствуйте! Понимаем Ваше ожидание. "
+        "Постараемся уточнить доступную информацию "
+        "об отправке заказа."
+    ),
+
+    (
+        "质量问题",
+        ["брак", "дефект", "сломался", "качество", "瑕疵"],
+        "Здравствуйте! Нам очень жаль, что возникла "
+        "проблема с товаром. Пожалуйста, опишите дефект, "
+        "чтобы мы могли помочь в рамках правил Ozon."
+    ),
+
+    (
+        "差评挽回",
+        ["не понравилось", "не рекомендую",
+         "ужасно", "плохо", "差评"],
+        "Здравствуйте! Спасибо за Ваш отзыв. "
+        "Нам жаль, что товар не оправдал Ваших ожиданий. "
+        "Уточните, пожалуйста, что именно Вас не устроило."
+    ),
+
+    (
+        "好评感谢",
+        ["спасибо", "отлично", "понравилось", "好评"],
+        "Большое спасибо за Ваш отзыв! "
+        "Благодарим Вас за доверие."
+    ),
+
+    (
+        "商品材质",
+        ["состав", "материал", "шерсть", "材质"],
+        "Здравствуйте! Информация о составе указана "
+        "в характеристиках товара. "
+        "Уточните, пожалуйста, что именно Вас интересует."
+    ),
+
+    (
+        "商品尺寸",
+        ["размер", "длина", "ширина", "尺寸"],
+        "Здравствуйте! Размеры указаны в карточке товара. "
+        "Если нужны дополнительные измерения, "
+        "пожалуйста, уточните их."
+    ),
+
+    (
+        "商品库存",
+        ["наличие", "наличии", "остаток", "库存"],
+        "Здравствуйте! Актуальное наличие товара "
+        "отображается на странице Ozon."
+    ),
+
+    (
+        "商品价格",
+        ["цена", "стоимость", "скидка", "价格"],
+        "Здравствуйте! Актуальная цена и доступные скидки "
+        "отображаются на странице товара Ozon."
+    )
+]
+
+
+def generate_reply(message):
+
+    text = txt(message).casefold().replace("ё", "е")
+
+    best_score = 0
+
+    result = (
+        "人工核对",
+        "Здравствуйте! Спасибо за Ваше обращение. "
+        "Уточните, пожалуйста, Ваш вопрос, "
+        "чтобы мы могли помочь Вам."
+    )
+
+    for scene, keywords, reply in SERVICE_RULES:
+
+        score = sum(
+            len(word) ** 2
+            for word in keywords
+            if word.replace("ё", "е") in text
+        )
+
+        if scene == "好评感谢" and any(
+            word in text for word in [
+                "не понравилось",
+                "не рекомендую",
+                "неплохо",
+                "差评"
+            ]
+        ):
+
+            score = 0
+
+        if score > best_score:
+
+            best_score = score
+            result = (scene, reply)
+
+    return result
+
+
+def customer_queue(monitor):
+
+    messages = get_list(
+        monitor,
+        "messages",
+        "unanswered_messages",
+        "未回复消息"
+    )
+
+    sent_or_queued = queued_keys("reply")
+
+    rows = []
+
+    for item in messages:
+
+        if confirmed(pick(
+            item,
+            "answered",
+            "replied",
+            "已回复",
+            default=False
+        )):
+
+            continue
+
+        message = txt(pick(
+            item,
+            "message",
+            "text",
+            "消息"
+        ))
+
+        if not message:
+            continue
+
+        message_id = txt(pick(
+            item,
+            "message_id",
+            "id",
+            "消息ID"
+        ))
+
+        chat_id = txt(pick(
+            item,
+            "chat_id",
+            "conversation_id",
+            "会话ID"
+        ))
+
+        key = (
+            digest(chat_id + "|" + message_id)
+            if message_id and chat_id
+            else digest(message)
+        )
+
+        scene, reply = generate_reply(message)
+
+        rows.append({
+            "任务ID": key,
+            "消息ID": message_id,
+            "会话ID": chat_id,
+            "买家消息": message,
+            "自动识别场景": scene,
+            "建议俄语回复": reply,
+            "状态": (
+                "已经入队"
+                if key in sent_or_queued
+                else "待审核"
+            )
+        })
+
+    return pd.DataFrame(rows)
+
+
+# ============================================================
+# 11. Ozon上架资料校验
+# 避免将估算成本和竞争对手图片直接用于上架
+# ============================================================
+
+def listing_issues(row, cfg):
+
+    issues = []
+
+    if not txt(row.get("自有货号")):
+        issues.append("缺少本店货号")
+
+    if not txt(row.get("自有标题")):
+        issues.append("缺少自有商品标题")
+
+    if not txt(row.get("俄语标题")):
+        issues.append("俄语标题待完成")
+
+    if not txt(row.get("俄语描述")):
+        issues.append("俄语卖点待完成")
+
+    if not txt(row.get("类目")):
+        issues.append("类目待补全")
+
+    if not valid_url(row.get("主图链接")):
+        issues.append("自有主图待补全")
+
+    if not row.get("成本重量已核实"):
+        issues.append("成本重量尚未核实")
+
+    stock = number(row.get("库存"))
+
+    if (
+        not math.isfinite(stock)
+        or stock <= 0
+        or stock % 1 != 0
+    ):
+
+        issues.append("真实库存待核实")
+
+    for field in [
+        "长度(mm)",
+        "宽度(mm)",
+        "高度(mm)"
+    ]:
+
+        value = number(row.get(field))
+
+        if not math.isfinite(value) or value <= 0:
+            issues.append(field + "待补全")
+
+    if not confirmed(row.get("已核实上架资料")):
+
+        issues.append(
+            "尚未确认商品合规、图片权利及类目资料"
+        )
+
+    price = number(row.get("建议售价(RUB)"))
+
+    profit, margin = profit_calc(
+        price,
+        number(row.get("采购成本(CNY)")),
+        number(row.get("商品重量(g)")),
+        cfg
+    )
+
+    if (
+        not math.isfinite(profit)
+        or profit < cfg["min_profit"]
+        or margin < cfg["target_margin"] - 0.000001
+    ):
+
+        issues.append("建议售价未满足利润要求")
+
+    return "；".join(issues)
+
+
+# ============================================================
+# 12. 生成俄语上架字段
+# ============================================================
+
+OZON_FIELDS = {
+    "Артикул": "自有货号",
+    "Название": "俄语标题",
+    "Цена, руб.": "建议售价(RUB)",
+    "Вес, г": "商品重量(g)",
+    "Ссылка на главное фото": "主图链接",
+    "Описание": "俄语描述",
+    "Бренд": "品牌",
+    "Длина, мм": "长度(mm)",
+    "Ширина, мм": "宽度(mm)",
+    "Высота, мм": "高度(mm)"
+}
+
+
+def make_draft(products):
+
+    rows = []
+
+    for _, row in products.iterrows():
+
+        item = {
+            target: row.get(source, "")
+            for target, source in OZON_FIELDS.items()
+        }
+
+        rows.append(item)
+
+    return pd.DataFrame(rows)
+
+
+def excel_bytes(df):
 
     output = io.BytesIO()
 
@@ -2381,219 +1958,187 @@ def excel_bytes(sheets):
         engine="openpyxl"
     ) as writer:
 
-        for name, df in sheets.items():
+        df.to_excel(
+            writer,
+            index=False,
+            sheet_name="商品数据"
+        )
 
-            df.to_excel(
-                writer,
-                sheet_name=name[:31],
-                index=False
-            )
+        ws = writer.book["商品数据"]
 
-        for ws in writer.book.worksheets:
+        ws.freeze_panes = "A2"
 
-            ws.freeze_panes = "A2"
-            ws.auto_filter.ref = ws.dimensions
+        # 防止导入文本作为Excel公式执行
+        for row in ws.iter_rows():
 
-            for cell in ws[1]:
+            for cell in row:
 
-                cell.font = Font(
-                    bold=True,
-                    color="FFFFFF"
-                )
-
-                cell.fill = PatternFill(
-                    fill_type="solid",
-                    fgColor="3478F6"
-                )
-
-                cell.alignment = Alignment(
-                    horizontal="center"
-                )
-
-            for i, cells in enumerate(ws.columns, 1):
-
-                width = 12
-
-                for cell in cells:
-
-                    # 防止抓取文本被当成Excel公式
-                    if cell.data_type == "f":
-                        cell.data_type = "s"
-
-                    if cell.value is not None:
-
-                        width = max(
-                            width,
-                            len(str(cell.value))
-                        )
-
-                    if isinstance(cell.value, float):
-
-                        cell.number_format = "#,##0.00"
-
-                ws.column_dimensions[
-                    get_column_letter(i)
-                ].width = min(width + 4, 55)
+                if cell.data_type == "f":
+                    cell.data_type = "s"
 
     return output.getvalue()
 
 
-def download_excel(label, filename, sheets, key):
+# ============================================================
+# 13. 官方模板自动填充
+# 使用一次配置，后续自动生成
+# ============================================================
 
-    try:
+def build_official_upload(products):
 
-        st.download_button(
-            label,
-            data=excel_bytes(sheets),
-            file_name=filename,
-            mime=EXCEL_MIME,
-            key=key,
-            use_container_width=True
+    if not TEMPLATE_FILE.exists():
+
+        raise ValueError(
+            "尚未配置ozon_official_template.xlsx。"
         )
 
-    except Exception as error:
-
-        st.warning(f"Excel生成提示：{error}")
-
-
-OZON_HEADERS = [
-    "Артикул",
-    "Название",
-    "Цена, руб.",
-    "Цена до скидки",
-    "Вес, г",
-    "Ссылка на главное фото",
-    "Описание"
-]
-
-
-def make_ozon_export(pool, use_promo=True):
-
-    rows = []
-    checks = []
-
-    for _, row in pool.iterrows():
-
-        price = row[
-            "活动价(RUB)"
-            if use_promo
-            else "目标定价(RUB)"
-        ]
-
-        old_price = row["划线原价(RUB)"]
-
-        if (
-            not row["确认划线价真实"]
-            or old_price <= price
-        ):
-
-            old_price = None
-
-        title = txt(row["俄语标题"])
-        desc = txt(row["俄语描述"])
-        image = txt(row["主图链接"])
-
-        profit, margin = unit_profit(
-            price,
-            row["采购成本(CNY)"],
-            row["商品重量(g)"]
-        )
-
-        issues = []
-
-        if not re.search(r"[А-Яа-яЁё]", title):
-            issues.append("俄语标题待补全")
-
-        if not re.search(r"[А-Яа-яЁё]", desc):
-            issues.append("俄语描述待补全")
-
-        if not valid_url(image):
-            issues.append("主图链接待补全")
-
-        if not txt(row["类目"]):
-            issues.append("类目待补全")
-
-        if not row["已核对成本重量"]:
-            issues.append("成本重量未核实")
-
-        if (
-            not math.isfinite(profit)
-            or profit <= 0
-            or margin < target_margin - 0.000001
-        ):
-            issues.append("未达到目标利润")
-
-        rows.append({
-            "Артикул": row["货号"],
-            "Название": title,
-            "Цена, руб.": price,
-            "Цена до скидки": old_price,
-            "Вес, г": math.ceil(row["商品重量(g)"]),
-            "Ссылка на главное фото": image,
-            "Описание": desc
-        })
-
-        checks.append({
-            "商品ID": row["商品ID"],
-            "货号": row["货号"],
-            "商品名称": row["中文商品名称"],
-            "类目": row["类目"],
-            "库存数量": row["库存数量"],
-            "发货仓库": row["发货仓库"],
-            "导出售价(RUB)": price,
-            "预计净利润(CNY)": round(profit, 2),
-            "净利率(%)": round(margin, 2),
-            "基础校验通过": not bool(issues),
-            "校验结果": (
-                "通过" if not issues else "；".join(issues)
-            )
-        })
-
-    return (
-        pd.DataFrame(rows, columns=OZON_HEADERS),
-        pd.DataFrame(checks)
+    config = read_json(
+        TEMPLATE_CONFIG,
+        {}
     )
 
+    if not config:
 
-def fill_template(content, sheet, start, mapping, data):
+        raise ValueError(
+            "尚未配置template_config.json。"
+        )
 
-    workbook = load_workbook(io.BytesIO(content))
+    category = txt(config.get("category"))
+
+    if not category:
+        raise ValueError("官方模板类目未配置。")
+
+    if not products["类目"].map(txt).eq(category).all():
+
+        raise ValueError(
+            "本批商品类目与官方模板不一致。"
+        )
+
+    mapping = config.get("columns", {})
+
+    if not isinstance(mapping, dict):
+        raise ValueError("模板列映射配置错误。")
+
+    required = [
+        "Артикул",
+        "Название",
+        "Цена, руб.",
+        "Вес, г",
+        "Ссылка на главное фото",
+        "Описание",
+        "Длина, мм",
+        "Ширина, мм",
+        "Высота, мм"
+    ]
+
+    required.extend(
+        config.get("required_fields", [])
+    )
+
+    missing_mapping = [
+        field for field in required
+        if field not in mapping
+    ]
+
+    if missing_mapping:
+
+        raise ValueError(
+            "官方模板尚未映射："
+            + "、".join(missing_mapping)
+        )
+
+    workbook = load_workbook(
+        io.BytesIO(stable_read(TEMPLATE_FILE))
+    )
 
     try:
+
+        sheet = config.get("sheet")
+
+        if sheet not in workbook.sheetnames:
+
+            raise ValueError("官方工作表名称不正确。")
 
         ws = workbook[sheet]
 
-        active = [
-            col for col in mapping.values()
-            if col > 0
-        ]
+        header_row = int(
+            config.get("header_row", 1)
+        )
 
-        if not active or len(active) != len(set(active)):
+        start_row = int(
+            config.get("start_row", 2)
+        )
 
-            raise ValueError("请检查重复或空白字段映射。")
+        if start_row <= header_row:
 
-        for offset, (_, row) in enumerate(data.iterrows()):
+            raise ValueError(
+                "商品起始行必须位于表头之后。"
+            )
 
-            for field, col in mapping.items():
+        indexes = {}
 
-                if col <= 0:
-                    continue
+        for field, letter in mapping.items():
 
-                value = row[field]
+            index = column_index_from_string(
+                str(letter).upper()
+            )
 
-                if pd.isna(value):
+            if index > ws.max_column:
+
+                raise ValueError(
+                    f"{letter}列超出官方模板范围。"
+                )
+
+            if not txt(ws.cell(
+                header_row,
+                index
+            ).value):
+
+                raise ValueError(
+                    f"{letter}列表头为空，请重新核对。"
+                )
+
+            indexes[field] = index
+
+        if len(indexes.values()) != len(
+            set(indexes.values())
+        ):
+
+            raise ValueError("模板列映射重复。")
+
+        for offset, (_, row) in enumerate(
+            products.iterrows()
+        ):
+
+            for field, col in indexes.items():
+
+                source = OZON_FIELDS.get(
+                    field,
+                    field
+                )
+
+                value = row.get(source)
+
+                if pd.isna(value) or not txt(value):
+
+                    if field in required:
+
+                        raise ValueError(
+                            f"商品{row['自有货号']}"
+                            f"缺少必填属性：{field}"
+                        )
+
                     continue
 
                 cell = ws.cell(
-                    row=start + offset,
+                    row=start_row + offset,
                     column=col
                 )
 
                 if cell.value not in (None, ""):
 
                     raise ValueError(
-                        f"{cell.coordinate}已有内容，"
-                        "请选择正确的空白行。"
+                        f"官方模板{cell.coordinate}已有内容。"
                     )
 
                 if hasattr(value, "item"):
@@ -2616,3310 +2161,1212 @@ def fill_template(content, sheet, start, mapping, data):
 
 
 # ============================================================
-# 15. 店铺流量报表
+# 14. 影刀任务队列发布
+# 固定文件名 + 唯一批次号 + 防重复
 # ============================================================
 
-TRAFFIC_FIELDS = {
-    "商品名称": [
-        "商品标题", "名称",
-        "Название", "Название товара"
-    ],
-    "货号": [
-        "SKU", "商品货号", "Артикул"
-    ],
-    "曝光量": [
-        "展示次数", "曝光次数",
-        "Показы", "impressions"
-    ],
-    "点击量": [
-        "点击次数", "商品点击量",
-        "Клики", "clicks"
-    ],
-    "订单量": [
-        "订单数", "Заказы", "orders"
-    ],
-    "当前售价(RUB)": [
-        "售价", "price", "Цена, руб.",
-        "卢布售价(RUB)"
-    ],
-    "日期": [
-        "统计日期", "Дата", "date"
-    ]
+QUEUE_CONFIG = {
+
+    "upload": (
+        UPLOAD_FILE,
+        UPLOAD_MANIFEST,
+        UPLOAD_RECEIPT
+    ),
+
+    "reply": (
+        REPLY_FILE,
+        REPLY_MANIFEST,
+        REPLY_RECEIPT
+    )
 }
 
 
-def traffic_mapping(raw):
+def publish_queue(kind, payload, keys):
 
-    lookup = {
-        header_key(alias): field
-        for field, aliases in TRAFFIC_FIELDS.items()
-        for alias in [field] + aliases
-    }
+    task_file, manifest_file, receipt_file = (
+        QUEUE_CONFIG[kind]
+    )
 
-    mapping = {}
-    skip = 0
+    keys = list(dict.fromkeys(keys))
 
-    for idx in range(min(10, len(raw))):
+    if not keys:
+        raise ValueError("没有可发布的任务。")
 
-        found = {}
+    batch_id = (
+        datetime.now().strftime("%Y%m%d%H%M%S")
+        + "-"
+        + uuid.uuid4().hex[:8]
+    )
 
-        for col in raw.columns:
+    with db() as conn:
 
-            field = lookup.get(
-                header_key(raw.iloc[idx][col])
+        conn.execute("BEGIN IMMEDIATE")
+
+        if (
+            task_file.exists()
+            or manifest_file.exists()
+            or receipt_file.exists()
+        ):
+
+            raise ValueError(
+                "上一批任务尚未完成确认，"
+                "为防止重复执行，暂不覆盖。"
             )
 
-            if field and field not in found:
-                found[field] = col
-
-        if len(found) > len(mapping):
-
-            mapping = found
-            skip = idx + 1
-
-    return mapping, skip
-
-
-def prepare_traffic(raw, mapping, skip):
-
-    raw = raw.iloc[skip:].reset_index(drop=True)
-
-    result = pd.DataFrame(index=range(len(raw)))
-
-    for field in TRAFFIC_FIELDS:
-
-        col = mapping.get(field)
-
-        result[field] = (
-            raw[col].tolist()
-            if col is not None and col in raw.columns
-            else None
-        )
-
-    metrics = ["曝光量", "点击量", "订单量"]
-
-    for field in metrics:
-
-        result[field] = pd.to_numeric(
-            result[field].map(count_number),
-            errors="coerce"
-        )
-
-    result["商品名称"] = result["商品名称"].map(txt)
-    result["货号"] = result["货号"].map(txt)
-
-    result["当前售价(RUB)"] = (
-        result["当前售价(RUB)"].map(price_number)
-    )
-
-    result["日期"] = pd.to_datetime(
-        result["日期"],
-        errors="coerce"
-    )
-
-    valid = (
-        result[metrics].notna().all(axis=1)
-        & (result[metrics] >= 0).all(axis=1)
-        & (result[metrics] % 1 == 0).all(axis=1)
-        & result["商品名称"].ne("")
-    )
-
-    return result.loc[valid].reset_index(drop=True)
-
-
-def unique_price(series):
-
-    prices = series.dropna()
-    prices = prices[prices > 0].unique()
-
-    return (
-        float(prices[0])
-        if len(prices) == 1
-        else math.nan
-    )
-
-
-def diagnose(traffic, pool):
-
-    if traffic.empty:
-        return pd.DataFrame()
-
-    traffic = traffic.copy()
-
-    for field, default in [
-        ("货号", ""),
-        ("当前售价(RUB)", math.nan)
-    ]:
-
-        if field not in traffic.columns:
-            traffic[field] = default
-
-    traffic["当前售价(RUB)"] = (
-        traffic["当前售价(RUB)"].map(price_number)
-    )
-
-    grouped = traffic.groupby(
-        ["货号", "商品名称"],
-        dropna=False,
-        as_index=False
-    ).agg({
-        "曝光量": "sum",
-        "点击量": "sum",
-        "订单量": "sum",
-        "当前售价(RUB)": unique_price
-    })
-
-    costs = {}
-
-    if not pool.empty:
-
-        costs = {
-            row["货号"]: row
-            for _, row in pool.iterrows()
-            if row["已核对成本重量"]
+        existing = {
+            row[0]
+            for row in conn.execute("""
+                SELECT item_key
+                FROM v7_queued
+                WHERE kind = ?
+            """, (kind,))
         }
 
-    rows = []
+        if existing.intersection(keys):
 
-    for _, row in grouped.iterrows():
-
-        e = row["曝光量"]
-        c = row["点击量"]
-        o = row["订单量"]
-
-        ctr = ratio(c, e)
-        cvr = ratio(o, c)
-
-        discount = 0
-
-        if c > e or o > c:
-
-            state = "报表口径异常"
-            priority = "P0"
-            advice = "核对曝光、点击和订单统计口径。"
-
-        elif e == 0:
-
-            state = "零曝光"
-            priority = "P0"
-
-            advice = (
-                "检查审核、库存、配送区域、"
-                "物流渠道和买家端可售状态。暂不降价。"
+            raise ValueError(
+                "存在已经批准过的任务，"
+                "请勿重复提交。"
             )
 
-        elif e < exposure_target:
+        # 先写执行文件
+        atomic_write(
+            task_file,
+            payload
+        )
 
-            state = "低曝光"
-            priority = "P1"
+        # 最后写manifest，表示文件已完整生成
+        manifest = {
+            "batch_id": batch_id,
+            "kind": kind,
+            "created_at": now_text(),
+            "filename": task_file.name,
+            "sha256": hashlib.sha256(
+                payload
+            ).hexdigest(),
+            "count": len(keys),
+            "item_keys": keys,
+            "status": "ready"
+        }
 
-            advice = (
-                "检查类目、属性和俄语核心搜索词，"
-                "优化标题及配送时效。"
+        write_json(
+            manifest_file,
+            manifest
+        )
+
+        conn.executemany("""
+            INSERT INTO v7_queued
+            (kind, item_key, batch_id, created_at)
+            VALUES (?, ?, ?, ?)
+        """, [
+            (
+                kind,
+                key,
+                batch_id,
+                now_text()
+            )
+            for key in keys
+        ])
+
+    log_event(
+        f"已批准{kind}任务，"
+        f"批次{batch_id}，共{len(keys)}条"
+    )
+
+    return batch_id
+
+
+# ============================================================
+# 15. 处理影刀执行回执
+# ============================================================
+
+def reconcile_receipt(kind):
+
+    task_file, manifest_file, receipt_file = (
+        QUEUE_CONFIG[kind]
+    )
+
+    if not receipt_file.exists():
+        return
+
+    if not manifest_file.exists():
+        return
+
+    with db() as conn:
+
+        conn.execute("BEGIN IMMEDIATE")
+
+        if (
+            not receipt_file.exists()
+            or not manifest_file.exists()
+        ):
+
+            return
+
+        receipt = read_json(receipt_file, {})
+        manifest = read_json(manifest_file, {})
+
+        if (
+            receipt.get("batch_id")
+            != manifest.get("batch_id")
+        ):
+
+            return
+
+        status = receipt.get("status")
+
+        if status not in ("success", "failed"):
+
+            return
+
+        # 恢复可能因异常退出而尚未写入的去重记录
+        conn.executemany("""
+            INSERT OR IGNORE INTO v7_queued
+            (kind, item_key, batch_id, created_at)
+            VALUES (?, ?, ?, ?)
+        """, [
+            (
+                kind,
+                key,
+                manifest["batch_id"],
+                now_text()
+            )
+            for key in manifest.get("item_keys", [])
+        ])
+
+        # 失败任务保留原文件，防止自动重复上传
+        if status == "failed":
+
+            return
+
+        batch = manifest["batch_id"]
+
+        # 先归档，确认归档成功后再清除活动队列
+        for path in [
+            task_file,
+            manifest_file,
+            receipt_file
+        ]:
+
+            if path.exists():
+
+                atomic_write(
+                    ARCHIVE_DIR / (
+                        batch + "_" + path.name
+                    ),
+                    path.read_bytes()
+                )
+
+        # 保存成功的任务回执
+        conn.execute("""
+            INSERT INTO v7_events
+            (event_time, message)
+            VALUES (?, ?)
+        """, (
+            now_text(),
+            f"{kind}批次{batch}执行成功"
+        ))
+
+        # 去重记录先持久化，再清理任务文件
+        conn.commit()
+
+        # 先移除就绪标记，避免影刀再次拾取
+        for path in [
+            manifest_file,
+            task_file,
+            receipt_file
+        ]:
+
+            if path.exists():
+                path.unlink()
+
+
+# ============================================================
+# 16. 自动分析统一入口
+# ============================================================
+
+def run_cycle(do_translate=True):
+
+    cfg = load_settings()
+
+    errors = []
+
+    products = pd.DataFrame()
+    monitor = {}
+
+    source = PRODUCT_FILE
+
+    try:
+
+        raw, source = read_product_matrix()
+
+        products = analyze_products(
+            infer_products(raw),
+            cfg
+        )
+
+        if (
+            do_translate
+            and file_is_fresh(source, cfg)
+        ):
+
+            translate_qualified(
+                products,
+                cfg
             )
 
-        elif ctr < ctr_target:
+        products = attach_translations(products)
 
-            state = "高曝光低点击"
-            priority = "P1"
-            discount = 5
+        if not products.empty:
 
-            advice = (
-                "优先优化主图，对比同规格竞品，"
-                "利润允许时测试5%降价。"
+            products["上架校验"] = products.apply(
+                lambda row: listing_issues(
+                    row,
+                    cfg
+                ),
+                axis=1
             )
 
-        elif c < click_sample:
+            already_queued = queued_keys("upload")
 
-            state = "转化样本不足"
-            priority = "P2"
-            advice = "继续积累点击量，暂不大幅改价。"
+            products["队列状态"] = products[
+                "自有货号"
+            ].map(
+                lambda sku:
+                "已批准"
+                if txt(sku) in already_queued
+                else "未批准"
+            )
 
-        elif cvr < cvr_target:
+    except Exception as error:
 
-            state = "高点击低转化"
-            priority = "P1"
-            discount = 8
+        errors.append(
+            f"选品文件读取提示：{error}"
+        )
 
-            advice = (
-                "完善材质、尺寸、详情页及物流信息，"
-                "利润允许时测试8%优惠。"
+    try:
+
+        monitor = load_monitor()
+
+    except Exception as error:
+
+        errors.append(
+            f"店铺监控读取提示：{error}"
+        )
+
+    for kind in ["upload", "reply"]:
+
+        try:
+
+            reconcile_receipt(kind)
+
+        except Exception as error:
+
+            errors.append(
+                f"{kind}回执处理提示：{error}"
+            )
+
+    return {
+        "settings": cfg,
+        "products": products,
+        "monitor": monitor,
+        "issues": diagnose_store(monitor, cfg),
+        "messages": customer_queue(monitor),
+        "product_source": source,
+        "errors": errors
+    }
+
+
+# ============================================================
+# 17. 独立无人值守Worker
+# 关闭网页后仍可继续读取、分析及翻译
+# ============================================================
+
+def worker():
+
+    init_db()
+
+    print("Ozon ERP V7.0 Worker 已启动")
+    print("监控目录：", BASE_DIR)
+    print("刷新间隔：", REFRESH_SECONDS, "秒")
+    print("按 Ctrl+C 停止程序")
+
+    while True:
+
+        try:
+
+            result = run_cycle(
+                do_translate=True
+            )
+
+            products = result["products"]
+
+            qualified = (
+                int(products["利润达标"].sum())
+                if not products.empty
+                else 0
+            )
+
+            print(
+                now_text(),
+                "| 商品：", len(products),
+                "| 高潜：", qualified,
+                "| 店铺问题：", len(result["issues"]),
+                "| 待回复：", len(result["messages"]),
+                flush=True
+            )
+
+            for error in result["errors"]:
+
+                print(error, flush=True)
+
+        except Exception as error:
+
+            print(
+                now_text(),
+                "运行提示：",
+                error,
+                flush=True
+            )
+
+        time.sleep(REFRESH_SECONDS)
+
+
+# 独立模式入口，避免启动Streamlit界面
+if __name__ == "__main__":
+
+    if "--translate" in sys.argv:
+
+        translate_subprocess()
+        sys.exit(0)
+
+    if "--worker" in sys.argv:
+
+        worker()
+        sys.exit(0)
+
+
+# ============================================================
+# 18. Streamlit实战运营界面
+# ============================================================
+
+import streamlit as st
+
+st.set_page_config(
+    page_title="Ozon ERP V7.0 实战运营",
+    page_icon="📦",
+    layout="wide"
+)
+
+init_db()
+
+st.markdown("""
+<style>
+
+.stApp {
+    background: #F4F6F9;
+}
+
+[data-testid="stDecoration"] {
+    display: none;
+}
+
+#MainMenu, footer {
+    visibility: hidden;
+}
+
+.block-container {
+    max-width: 100%;
+    padding: 1.5rem 2rem;
+}
+
+[data-testid="stSidebar"] {
+    background: #FFFFFF;
+}
+
+[data-testid="stMetric"] {
+    background: #FFFFFF;
+    border-radius: 10px;
+    padding: 15px;
+}
+
+[data-testid="stVerticalBlockBorderWrapper"] {
+    background: #FFFFFF;
+    border-radius: 10px;
+}
+
+.stButton > button,
+.stDownloadButton > button {
+    border-radius: 7px;
+    min-height: 40px;
+    font-weight: 600;
+}
+
+</style>
+""", unsafe_allow_html=True)
+
+
+# ============================================================
+# 19. 左侧运营参数
+# 修改后保存，Worker自动读取最新配置
+# ============================================================
+
+settings = load_settings()
+
+with st.sidebar:
+
+    st.header("Ozon ERP V7.0")
+
+    st.caption("无人值守运营工作台")
+
+    with st.form("financial_settings"):
+
+        exchange_rate = st.number_input(
+            "人民币兑卢布汇率",
+            min_value=0.01,
+            value=float(settings["exchange_rate"])
+        )
+
+        commission = st.slider(
+            "平台佣金率（%）",
+            0.0,
+            90.0,
+            float(settings["commission"])
+        )
+
+        withdrawal = st.slider(
+            "提现汇损（%）",
+            0.0,
+            30.0,
+            float(settings["withdrawal"])
+        )
+
+        first_fee = st.number_input(
+            "物流基础费用（元）",
+            min_value=0.0,
+            value=float(settings["first_fee"])
+        )
+
+        extra_fee = st.number_input(
+            "每100克续重（元）",
+            min_value=0.0,
+            value=float(settings["extra_fee"])
+        )
+
+        other_fee = st.number_input(
+            "其他单件成本（元）",
+            min_value=0.0,
+            value=float(settings["other_fee"])
+        )
+
+        min_profit = st.number_input(
+            "最低单件利润（元）",
+            min_value=0.0,
+            value=float(settings["min_profit"])
+        )
+
+        min_margin = st.number_input(
+            "最低净利率（%）",
+            min_value=0.0,
+            max_value=95.0,
+            value=float(settings["min_margin"])
+        )
+
+        target_margin = st.number_input(
+            "目标净利率（%）",
+            min_value=0.0,
+            max_value=95.0,
+            value=float(settings["target_margin"])
+        )
+
+        with st.expander("默认商品估算设置"):
+
+            cost_ratio = st.slider(
+                "采购成本估算比例（%）",
+                0.0,
+                100.0,
+                float(settings["cost_ratio"])
+            )
+
+            default_weight = st.number_input(
+                "默认商品重量(g)",
+                min_value=1,
+                value=int(settings["default_weight"])
+            )
+
+            default_sales = st.number_input(
+                "默认月销量",
+                min_value=0,
+                value=int(settings["default_sales"])
+            )
+
+            default_reviews = st.number_input(
+                "默认评论数",
+                min_value=0,
+                value=int(settings["default_reviews"])
+            )
+
+        translation_enabled = st.checkbox(
+            "自动联网翻译商品文案",
+            value=settings["translation_enabled"]
+        )
+
+        if st.form_submit_button(
+            "保存并应用运营参数",
+            use_container_width=True
+        ):
+
+            if (
+                commission
+                + withdrawal
+                + target_margin >= 100
+            ):
+
+                st.warning(
+                    "佣金、汇损及目标净利率之和必须小于100%。"
+                )
+
+            else:
+
+                settings.update({
+                    "exchange_rate": exchange_rate,
+                    "commission": commission,
+                    "withdrawal": withdrawal,
+                    "first_fee": first_fee,
+                    "extra_fee": extra_fee,
+                    "other_fee": other_fee,
+                    "min_profit": min_profit,
+                    "min_margin": min_margin,
+                    "target_margin": target_margin,
+                    "cost_ratio": cost_ratio,
+                    "default_weight": default_weight,
+                    "default_sales": default_sales,
+                    "default_reviews": default_reviews,
+                    "translation_enabled": translation_enabled
+                })
+
+                write_json(
+                    SETTINGS_FILE,
+                    settings
+                )
+
+                st.success("运营参数已保存。")
+
+    st.success("● 本地免Seller API模式")
+
+    st.caption(
+        "网页每30秒检查同步文件。"
+        "翻译可能延长实际刷新周期。"
+    )
+
+    st.caption(
+        "如需关闭网页继续运行，"
+        "请同时启动独立Worker。"
+    )
+
+
+# ============================================================
+# 20. 主运营工作台
+# ============================================================
+
+st.title("Ozon 全自动运营工作台")
+
+page = st.radio(
+    "工作区域",
+    [
+        "自动选品与上架队列",
+        "店铺异常诊断",
+        "俄语客服待办",
+        "影刀任务状态"
+    ],
+    horizontal=True,
+    label_visibility="collapsed"
+)
+
+# 建议启动独立Worker承担联网翻译；
+# 网页模式也可单独执行有限批次翻译。
+browser_translate = st.checkbox(
+    "在网页刷新时自动翻译",
+    value=True,
+    help="独立Worker已经运行时，可以关闭此项。"
+)
+
+
+@st.fragment(run_every="30s")
+def operation_center():
+
+    try:
+
+        data = run_cycle(
+            do_translate=browser_translate
+        )
+
+    except Exception as error:
+
+        st.warning(f"自动读取提示：{error}")
+        return
+
+    cfg = data["settings"]
+
+    products = data["products"]
+    issues = data["issues"]
+    messages = data["messages"]
+    monitor = data["monitor"]
+
+    source = data["product_source"]
+
+    source_fresh = file_is_fresh(
+        source,
+        cfg
+    )
+
+    monitor_fresh = file_is_fresh(
+        MONITOR_FILE,
+        cfg
+    )
+
+    # --------------------------------------------------------
+    # 顶部自动抓取更新时间
+    # --------------------------------------------------------
+
+    st.info(
+        "上次自动抓取更新于："
+        + file_time(source)
+    )
+
+    st.caption(
+        "选品文件："
+        + source.name
+        + " ｜ 店铺监控文件更新："
+        + file_time(MONITOR_FILE)
+    )
+
+    if monitor.get("updated_at"):
+
+        st.caption(
+            "影刀记录的后台采集时间："
+            + str(monitor["updated_at"])
+        )
+
+    if not source_fresh:
+
+        st.warning(
+            "选品文件尚未生成或更新时间过旧，"
+            "暂不批准新的上架任务。"
+        )
+
+    if not monitor_fresh:
+
+        st.warning(
+            "后台监控文件尚未生成或数据过旧，"
+            "请检查影刀同步任务。"
+        )
+
+    for error in data["errors"]:
+
+        st.warning(error)
+
+    high = (
+        products[products["利润达标"]]
+        if not products.empty
+        else pd.DataFrame()
+    )
+
+    waiting_messages = (
+        messages[
+            messages["状态"] == "待审核"
+        ]
+        if not messages.empty
+        else pd.DataFrame()
+    )
+
+    cols = st.columns(4)
+
+    cols[0].metric(
+        "监控商品",
+        len(products)
+    )
+
+    cols[1].metric(
+        "利润达标",
+        len(high)
+    )
+
+    cols[2].metric(
+        "待处理店铺问题",
+        len(issues)
+    )
+
+    cols[3].metric(
+        "待回复俄语咨询",
+        len(waiting_messages)
+    )
+
+    # ========================================================
+    # 工作区1：自动选品与上架
+    # ========================================================
+
+    if page == "自动选品与上架队列":
+
+        st.subheader("自动筛选高潜商品")
+
+        if products.empty:
+
+            st.info(
+                "等待影刀生成ozon_auto_data.xlsx。"
+            )
+
+            return
+
+        visible = [
+            "商品名称",
+            "卢布售价(RUB)",
+            "采购成本(CNY)",
+            "商品重量(g)",
+            "跨境运费(CNY)",
+            "预估净利润(CNY)",
+            "净利率(%)",
+            "建议售价(RUB)",
+            "数据说明",
+            "翻译状态",
+            "队列状态"
+        ]
+
+        st.dataframe(
+            products[visible],
+            hide_index=True,
+            use_container_width=True,
+            height=320
+        )
+
+        st.caption(
+            "采购成本、重量、销量及评论缺失时自动估算。"
+            "估算值仅用于筛选，不可直接作为正式上架资料。"
+        )
+
+        st.subheader("批准自动上架")
+
+        if high.empty:
+
+            st.info(
+                "当前没有符合利润筛选条件的商品。"
+            )
+
+            return
+
+        candidates = high[
+            high["队列状态"] == "未批准"
+        ].copy()
+
+        if candidates.empty:
+
+            st.success(
+                "当前利润达标商品均已进入过上架队列。"
+            )
+
+            return
+
+        candidates["可正式上架"] = (
+            candidates["上架校验"].eq("")
+        )
+
+        draft = candidates[[
+            "商品ID",
+            "自有货号",
+            "商品名称",
+            "俄语标题",
+            "俄语描述",
+            "建议售价(RUB)",
+            "预估净利润(CNY)",
+            "上架校验",
+            "可正式上架"
+        ]].copy()
+
+        draft.insert(
+            0,
+            "批准",
+            draft["可正式上架"]
+        )
+
+        table_key = digest(
+            draft.to_json(
+                orient="records",
+                force_ascii=False
+            )
+        )[:16]
+
+        with st.form(
+            "approve_upload_" + table_key
+        ):
+
+            edited = st.data_editor(
+                draft,
+                hide_index=True,
+                use_container_width=True,
+                height=350,
+                key="upload_editor_" + table_key,
+                disabled=[
+                    col for col in draft.columns
+                    if col != "批准"
+                ],
+                column_config={
+                    "商品ID": None,
+                    "批准":
+                        st.column_config.CheckboxColumn()
+                }
+            )
+
+            confirm_upload = st.checkbox(
+                "确认所选商品资料、价格、库存、图片权利"
+                "和官方类目模板均已核实"
+            )
+
+            approve = st.form_submit_button(
+                "批准自动上架",
+                type="primary",
+                use_container_width=True
+            )
+
+            if approve:
+
+                if not source_fresh:
+
+                    st.warning("源数据已过期，暂不发布任务。")
+
+                elif not confirm_upload:
+
+                    st.info("请先确认正式上架资料。")
+
+                else:
+
+                    selected_ids = edited.loc[
+                        edited["批准"],
+                        "商品ID"
+                    ]
+
+                    ready = candidates[
+                        candidates["商品ID"].isin(
+                            selected_ids
+                        )
+                    ].copy()
+
+                    if ready.empty:
+
+                        st.info("没有选择商品。")
+
+                    elif ready["上架校验"].ne("").any():
+
+                        st.warning(
+                            "所选商品存在未核实资料，"
+                            "请根据校验结果补全。"
+                        )
+
+                    elif ready["自有货号"].duplicated().any():
+
+                        st.warning("本店货号存在重复。")
+
+                    else:
+
+                        try:
+
+                            payload = build_official_upload(
+                                ready
+                            )
+
+                            batch = publish_queue(
+                                "upload",
+                                payload,
+                                ready[
+                                    "自有货号"
+                                ].map(txt).tolist()
+                            )
+
+                            st.success(
+                                "上架文件已生成："
+                                "ozon_upload_ready.xlsx"
+                            )
+
+                            st.caption(
+                                "批次编号：" + batch
+                            )
+
+                        except Exception as error:
+
+                            st.warning(str(error))
+
+        st.download_button(
+            "下载全部高潜商品俄语上架草稿",
+            data=excel_bytes(
+                make_draft(candidates)
+            ),
+            file_name="ozon_upload_draft.xlsx",
+            mime=(
+                "application/vnd.openxmlformats-officedocument."
+                "spreadsheetml.sheet"
+            ),
+            use_container_width=True
+        )
+
+        st.caption(
+            "草稿仅供审核，不是影刀正式上传任务。"
+        )
+
+    # ========================================================
+    # 工作区2：店铺异常诊断
+    # ========================================================
+
+    elif page == "店铺异常诊断":
+
+        st.subheader("当前店铺问题")
+
+        if not monitor:
+
+            st.info(
+                "等待影刀生成store_monitor.json。"
+            )
+
+            return
+
+        if issues.empty:
+
+            st.info(
+                "当前已读取的数据中未识别到指定问题。"
+                "请确认后台指标是否采集完整。"
             )
 
         else:
 
-            state = "指标达标"
-            priority = "P3"
-            advice = "维持价格、库存及配送稳定。"
-
-        suggested = None
-        floor = None
-        note = "暂不改价"
-
-        current = row["当前售价(RUB)"]
-
-        if discount:
-
-            product = costs.get(row["货号"])
-
-            if product is None:
-
-                note = (
-                    f"候选测试降价{discount}%，"
-                    "尚未匹配已核实成本。"
-                )
-
-            elif pd.isna(current):
-
-                note = "缺少明确的当前售价"
-
-            else:
-
-                floor = floor_price(
-                    product["采购成本(CNY)"],
-                    product["商品重量(g)"],
-                    target_margin
-                )
-
-                if floor is None or floor >= current:
-
-                    note = "暂无目标利润降价空间"
-
-                else:
-
-                    candidate = max(
-                        floor,
-                        math.ceil(current * (1 - discount / 100))
-                    )
-
-                    if candidate < current:
-
-                        suggested = candidate
-
-                        note = (
-                            f"建议测试降价"
-                            f"{(1-candidate/current)*100:.2f}%"
-                        )
-
-        item = row.to_dict()
-
-        item.update({
-            "点击率(%)": round(ctr, 2),
-            "转化率(%)": round(cvr, 2),
-            "诊断结果": state,
-            "优先级": priority,
-            "候选降价幅度(%)": discount,
-            "目标利润最低价(RUB)": floor,
-            "建议测试售价(RUB)": suggested,
-            "改价说明": note,
-            "优化建议": advice
-        })
-
-        rows.append(item)
-
-    return pd.DataFrame(rows).sort_values(
-        ["优先级", "曝光量"],
-        ascending=[True, False]
-    ).reset_index(drop=True)
-
-
-# ============================================================
-# 16. 驾驶舱历史数据记录
-# 不伪造30天走势或环比涨幅
-# ============================================================
-
-def snapshot():
-
-    raw = load_report("product_data")
-
-    analyzed, _ = analyze_products(raw)
-
-    selected = select_products(analyzed)
-
-    today = date.today().isoformat()
-
-    today_count = (
-        int(selected["导入日期"].eq(today).sum())
-        if not selected.empty
-        else 0
-    )
-
-    payload = {
-        "total": len(raw),
-        "potential": today_count,
-        "avg_profit": (
-            float(analyzed["单件净利润(CNY)"].mean())
-            if not analyzed.empty else None
-        ),
-        "avg_margin": (
-            float(analyzed["净利率(%)"].mean())
-            if not analyzed.empty else None
-        ),
-        "pending": pending_messages(),
-        "rate": exchange_rate
-    }
-
-    with db() as conn:
-
-        conn.execute("""
-            INSERT INTO dashboard_history (day, payload)
-            VALUES (?, ?)
-
-            ON CONFLICT(day)
-            DO UPDATE SET payload = excluded.payload
-        """, (
-            today,
-            json.dumps(payload, ensure_ascii=False)
-        ))
-
-    return payload
-
-
-def history_data():
-
-    start = (
-        date.today() - timedelta(days=29)
-    ).isoformat()
-
-    with db() as conn:
-
-        rows = conn.execute("""
-            SELECT day, payload
-            FROM dashboard_history
-            WHERE day >= ?
-            ORDER BY day
-        """, (start,)).fetchall()
-
-    return pd.DataFrame([
-        {"day": day, **json.loads(payload)}
-        for day, payload in rows
-    ])
-
-
-# ============================================================
-# 17. Plotly商业级图表组件
-# ============================================================
-
-def style_chart(fig, height=235):
-
-    fig.update_layout(
-        height=height,
-        paper_bgcolor="#FFFFFF",
-        plot_bgcolor="#FFFFFF",
-        font=dict(
-            color=MUTED,
-            size=11
-        ),
-        margin=dict(
-            l=12,
-            r=12,
-            t=15,
-            b=15
-        ),
-        legend=dict(
-            orientation="h",
-            y=-0.12
-        )
-    )
-
-    fig.update_xaxes(showgrid=False)
-
-    fig.update_yaxes(gridcolor="#EDF1F6")
-
-    return fig
-
-
-def sparkline(values, color):
-
-    values = pd.Series(values).dropna()
-
-    fig = go.Figure()
-
-    if not values.empty:
-
-        fig.add_trace(go.Scatter(
-            x=list(range(len(values))),
-            y=values.tolist(),
-            mode=(
-                "lines"
-                if len(values) > 1
-                else "markers"
-            ),
-            line=dict(
-                color=color,
-                width=2.5,
-                shape="spline",
-                smoothing=0.8
-            ),
-            fill="tozeroy" if len(values) > 1 else None,
-            fillcolor=(
-                "rgba(24,185,130,0.08)"
-                if color == GREEN
-                else "rgba(242,85,85,0.08)"
-            ),
-            hoverinfo="skip"
-        ))
-
-    fig.update_layout(
-        height=65,
-        margin=dict(l=0, r=0, t=4, b=4),
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        showlegend=False
-    )
-
-    fig.update_xaxes(visible=False)
-    fig.update_yaxes(visible=False)
-
-    return fig
-
-
-def kpi_card(label, value, history, field, kind="number"):
-
-    series = (
-        history[field].dropna()
-        if field in history.columns
-        else pd.Series(dtype=float)
-    )
-
-    change = None
-
-    if (
-        len(series) >= 2
-        and pd.notna(value)
-        and series.iloc[-2] != 0
-    ):
-
-        change = (
-            value - series.iloc[-2]
-        ) / abs(series.iloc[-2]) * 100
-
-    if pd.isna(value):
-
-        display = "—"
-
-    elif kind == "money":
-
-        display = f"¥{value:,.2f}"
-
-    elif kind == "rate":
-
-        display = f"{value:.4f}"
-
-    else:
-
-        display = f"{value:,.0f}"
-
-    if change is None:
-
-        tag = "暂无环比"
-        css = "delta-neutral"
-        color = GREEN
-
-    elif change > 0:
-
-        tag = f"▲ {change:.1f}%"
-        css = "delta-up"
-        color = GREEN
-
-    elif change < 0:
-
-        tag = f"▼ {abs(change):.1f}%"
-        css = "delta-down"
-        color = RED
-
-    else:
-
-        tag = "持平"
-        css = "delta-neutral"
-        color = BLUE
-
-    with st.container(border=True):
-
-        st.markdown(
-            f'<div class="kpi-label">{label}</div>',
-            unsafe_allow_html=True
+            st.dataframe(
+                issues,
+                hide_index=True,
+                use_container_width=True,
+                height=420
+            )
+
+            st.download_button(
+                "导出店铺问题及改价建议",
+                data=excel_bytes(issues),
+                file_name="ozon_store_diagnosis.xlsx",
+                mime=(
+                    "application/vnd.openxmlformats-officedocument."
+                    "spreadsheetml.sheet"
+                ),
+                use_container_width=True
+            )
+
+        st.caption(
+            "曝光低于50不一定属于滞销。"
+            "10%降价仅为候选测试方案，"
+            "缺货、零曝光及低于利润底线的商品优先排查。"
         )
 
-        left, right = st.columns([1.35, 1])
+    # ========================================================
+    # 工作区3：俄语客服
+    # ========================================================
+
+    elif page == "俄语客服待办":
+
+        st.subheader("自动生成俄语客服回复")
+
+        if waiting_messages.empty:
+
+            st.info("暂无新的待审核俄语消息。")
+
+            return
+
+        options = {
+            row["任务ID"]:
+            txt(row["买家消息"])[:70]
+            for _, row in waiting_messages.iterrows()
+        }
+
+        selected_id = st.selectbox(
+            "选择买家消息",
+            list(options.keys()),
+            format_func=lambda x: options[x]
+        )
+
+        item = waiting_messages[
+            waiting_messages["任务ID"] == selected_id
+        ].iloc[0]
+
+        left, right = st.columns(2)
 
         with left:
 
-            st.markdown(
-                f'<div class="kpi-value">{display}</div>'
-                f'<span class="{css}">{tag}</span>',
-                unsafe_allow_html=True
+            st.markdown("**买家原始消息**")
+
+            st.write(
+                item["买家消息"]
+            )
+
+            st.caption(
+                "识别场景："
+                + item["自动识别场景"]
             )
 
         with right:
 
-            st.plotly_chart(
-                sparkline(series, color),
-                use_container_width=True,
-                config={"displayModeBar": False},
-                key="spark_" + field
+            st.markdown("**建议俄语回复**")
+
+            reply = st.text_area(
+                "可直接编辑",
+                value=item["建议俄语回复"],
+                height=180,
+                key="reply_" + selected_id
             )
 
+            st.code(
+                reply,
+                language=None
+            )
 
-def donut(labels, values, colors, center, subtitle):
+            st.caption(
+                "点击代码框右上角即可复制。"
+            )
 
-    fig = go.Figure(go.Pie(
-        labels=labels,
-        values=values,
-        hole=0.76,
-        sort=False,
-        direction="clockwise",
-        textinfo="none",
-        marker=dict(
-            colors=colors,
-            line=dict(color="#FFFFFF", width=2)
+        approved = st.checkbox(
+            "已核对买家诉求及实际订单情况",
+            key="reply_confirm_" + selected_id
         )
-    ))
 
-    fig.add_annotation(
-        text=(
-            f"<b>{html.escape(str(center))}</b>"
-            f"<br><span style='font-size:11px'>"
-            f"{html.escape(subtitle)}</span>"
-        ),
-        x=0.5,
-        y=0.5,
-        showarrow=False,
-        font=dict(size=25, color=TEXT)
-    )
-
-    fig.update_layout(
-        showlegend=False
-    )
-
-    return style_chart(fig, 205)
-
-
-def progress_item(label, value, maximum=100, suffix=""):
-
-    percent = (
-        max(0, min(100, value / maximum * 100))
-        if maximum > 0 else 0
-    )
-
-    st.markdown(
-        f"""
-        <div class="progress-label">
-            <span>{html.escape(str(label)[:45])}</span>
-            <span>{value:.1f}{suffix}</span>
-        </div>
-        <div class="progress-track">
-            <div class="progress-fill"
-                 style="width:{percent}%">
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
-
-
-def alert_item(message, color):
-
-    st.markdown(
-        f"""
-        <div class="alert-item">
-            <span class="status-dot"
-                  style="background:{color}"></span>
-            <span>{html.escape(message)}</span>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
-
-
-# ============================================================
-# 18. 初次加载本地影刀CSV
-# ============================================================
-
-if not st.session_state.initialized:
-
-    st.session_state.initialized = True
-
-    try:
-
-        if (
-            load_report("product_data").empty
-            and AUTO_FILE.exists()
+        if st.button(
+            "批准并推入影刀发送队列",
+            type="primary",
+            use_container_width=True
         ):
 
-            raw = read_raw(
-                AUTO_FILE.read_bytes(),
-                AUTO_FILE.name
-            )
+            if not monitor_fresh:
 
-            data, mapping, methods, head = infer_columns(raw)
-
-            products = convert_products(
-                data,
-                mapping,
-                methods
-            )
-
-            if not products.empty:
-
-                save_report("product_data", products)
-
-                st.session_state.raw_data = raw
-                st.session_state.source_name = AUTO_FILE.name
-                st.session_state.import_mapping = mapping
-                st.session_state.import_header = head
-
-                add_event(
-                    f"自动读取本地CSV：{len(products)}条"
+                st.warning(
+                    "后台数据过期，请先更新店铺状态。"
                 )
 
-    except Exception as error:
+            elif not approved:
 
-        st.info(f"本地文件读取提示：{error}")
+                st.info("请先核对客服回复。")
 
+            elif not txt(reply):
 
-# ============================================================
-# PAGE 1：数据驾驶舱
-# 严格采用 5 / 3 / 3 / 2 卡片网格布局
-# ============================================================
+                st.info("回复内容不能为空。")
 
-def dashboard_page():
-
-    page_header(
-        "数据驾驶舱",
-        "Ozon跨境电商全链路运营监控 · "
-        + datetime.now().strftime("%Y年%m月%d日")
-    )
-
-    raw = load_report("product_data")
-    traffic = load_report("traffic_data")
-    pool = load_pool()
-
-    analyzed, pending = analyze_products(raw)
-
-    selected = select_products(analyzed)
-
-    problems = diagnose(traffic, pool)
-
-    current = snapshot()
-    history = history_data()
-
-    # --------------------------------------------------------
-    # 第一行：5张KPI指标卡
-    # --------------------------------------------------------
-
-    columns = st.columns(5, gap="small")
-
-    kpis = [
-        (
-            "监控选品总量",
-            current["total"],
-            "total",
-            "number"
-        ),
-        (
-            "今日高潜爆款",
-            current["potential"],
-            "potential",
-            "number"
-        ),
-        (
-            "平均预估净利",
-            current["avg_profit"],
-            "avg_profit",
-            "money"
-        ),
-        (
-            "待处理俄语咨询",
-            current["pending"],
-            "pending",
-            "number"
-        ),
-        (
-            "卢布汇率",
-            current["rate"],
-            "rate",
-            "rate"
-        )
-    ]
-
-    for col, item in zip(columns, kpis):
-
-        with col:
-
-            kpi_card(
-                item[0],
-                item[1],
-                history,
-                item[2],
-                item[3]
-            )
-
-    st.caption(
-        "环比基于上一条日度记录；"
-        "高潜爆款为筛选标签，不代表实际爆款。"
-        f" 汇率来源：{st.session_state.fx_source}"
-        f" {st.session_state.fx_date}"
-    )
-
-    # --------------------------------------------------------
-    # 第二行：达标率、类目机会榜、智能预警
-    # --------------------------------------------------------
-
-    c1, c2, c3 = st.columns(3)
-
-    with c1:
-
-        with st.container(border=True):
-
-            card_title("选品池达标率")
-
-            total = len(analyzed)
-            qualified = len(selected)
-
-            pass_rate = ratio(qualified, total)
-
-            fig = donut(
-                ["达标", "未达标"],
-                (
-                    [qualified, total - qualified]
-                    if total else [0, 1]
-                ),
-                [BLUE, "#EAF0F8"],
-                f"{pass_rate:.0f}%" if total else "—",
-                "高潜选品占比"
-            )
-
-            st.plotly_chart(
-                fig,
-                use_container_width=True,
-                config={"displayModeBar": False}
-            )
-
-            st.caption(
-                f"已核算 {total} 件 ｜ 达标 {qualified} 件"
-            )
-
-    with c2:
-
-        with st.container(border=True):
-
-            card_title("各细分类目机会榜")
-
-            if selected.empty:
-
-                st.info("导入选品数据后自动生成机会榜。")
-
-            else:
-
-                temp = selected.copy()
-
-                temp["类目"] = (
-                    temp["类目"].replace("", "未分类")
-                )
-
-                scores = temp.groupby(
-                    "类目"
-                )["推荐指数"].mean().sort_values(
-                    ascending=False
-                )
-
-                for name, score in scores.head(5).items():
-
-                    progress_item(
-                        name,
-                        float(score),
-                        100,
-                        "分"
-                    )
-
-    with c3:
-
-        with st.container(border=True):
-
-            card_title("店铺智能预警")
-
-            if not problems.empty:
-
-                for state, color in [
-                    ("零曝光", RED),
-                    ("低曝光", ORANGE),
-                    ("高曝光低点击", ORANGE),
-                    ("高点击低转化", RED)
-                ]:
-
-                    count = int(
-                        problems["诊断结果"].eq(state).sum()
-                    )
-
-                    if count:
-
-                        alert_item(
-                            f"{count}款商品存在{state}问题",
-                            color
-                        )
-
-            else:
-
-                alert_item(
-                    "待导入Ozon后台流量报表",
-                    BLUE
-                )
-
-            if not pending.empty:
-
-                alert_item(
-                    f"{len(pending)}条记录待补全名称或价格",
-                    ORANGE
-                )
-
-            if not analyzed.empty:
-
-                estimated = int(
-                    analyzed["估算项数量"].gt(0).sum()
-                )
-
-                if estimated:
-
-                    alert_item(
-                        f"{estimated}款商品含估算数据",
-                        ORANGE
-                    )
-
-            if not pool.empty:
-
-                untranslated = int(
-                    pool["俄语标题"].map(txt).eq("").sum()
-                )
-
-                alert_item(
-                    f"{untranslated}款商品待翻译",
-                    BLUE
-                )
-
-            alert_item(
-                f"{pending_messages()}条咨询待处理",
-                BLUE
-            )
-
-    # --------------------------------------------------------
-    # 第三行：利润趋势、盈利结构、TOP5排行
-    # --------------------------------------------------------
-
-    c1, c2, c3 = st.columns(3)
-
-    with c1:
-
-        with st.container(border=True):
-
-            card_title("近30天选品利润趋势")
-
-            fig = go.Figure()
-
-            if not history.empty:
-
-                fig.add_trace(go.Scatter(
-                    x=history["day"],
-                    y=history["avg_profit"],
-                    name="平均净利 ¥",
-                    mode="lines+markers",
-                    line=dict(
-                        color=BLUE,
-                        width=3,
-                        shape="spline"
-                    )
-                ))
-
-                fig.add_trace(go.Scatter(
-                    x=history["day"],
-                    y=history["avg_margin"],
-                    name="平均净利率 %",
-                    mode="lines+markers",
-                    yaxis="y2",
-                    line=dict(
-                        color=GREEN,
-                        width=3,
-                        shape="spline"
-                    )
-                ))
-
-            fig.update_layout(
-                yaxis=dict(title="元"),
-                yaxis2=dict(
-                    title="%",
-                    overlaying="y",
-                    side="right",
-                    showgrid=False
-                )
-            )
-
-            st.plotly_chart(
-                style_chart(fig, 240),
-                use_container_width=True,
-                config={"displayModeBar": False}
-            )
-
-            st.caption("仅显示已保存的真实测算记录。")
-
-    with c2:
-
-        with st.container(border=True):
-
-            card_title("商品盈利结构分布")
-
-            if analyzed.empty:
-
-                values = [1]
-                labels = ["暂无数据"]
-                colors = ["#EAF0F8"]
-
-            else:
-
-                margin = analyzed["净利率(%)"]
-
-                values = [
-                    int(margin.ge(30).sum()),
-                    int(((margin >= 15) & (margin < 30)).sum()),
-                    int(((margin > 0) & (margin < 15)).sum()),
-                    int(margin.le(0).sum())
-                ]
-
-                labels = [
-                    "高利润",
-                    "中利润",
-                    "低利润",
-                    "无正利润"
-                ]
-
-                colors = [BLUE, GREEN, ORANGE, RED]
-
-            fig = donut(
-                labels,
-                values,
-                colors,
-                len(analyzed),
-                "总SKU"
-            )
-
-            st.plotly_chart(
-                fig,
-                use_container_width=True,
-                config={"displayModeBar": False}
-            )
-
-            st.caption(
-                "🔵 高利润  🟢 中利润  🟠 低利润  🔴 无正利润"
-            )
-
-    with c3:
-
-        with st.container(border=True):
-
-            card_title("TOP5 蓝海爆款净利排行")
-
-            if selected.empty:
-
-                st.info("暂无符合筛选要求的商品。")
-
-            else:
-
-                top = selected.sort_values(
-                    "单件净利润(CNY)",
-                    ascending=False
-                ).head(5)
-
-                maximum = float(
-                    top["单件净利润(CNY)"].max()
-                )
-
-                for _, row in top.iterrows():
-
-                    progress_item(
-                        row["商品名称"],
-                        float(row["单件净利润(CNY)"]),
-                        maximum,
-                        "元"
-                    )
-
-    # --------------------------------------------------------
-    # 第四行：商品全链路看板 + 运营动态
-    # --------------------------------------------------------
-
-    c1, c2 = st.columns([1.4, 1])
-
-    with c1:
-
-        with st.container(border=True):
-
-            card_title("商品全链路推进看板")
-
-            stages = {
-                "影刀已抓取": [],
-                "已核算净利": [],
-                "已自动译俄语": [],
-                "已生成上架表": []
-            }
-
-            pool_map = (
-                {
-                    row["商品ID"]: row
-                    for _, row in pool.iterrows()
-                }
-                if not pool.empty
-                else {}
-            )
-
-            seen = set()
-
-            for _, row in pending.iterrows():
-
-                stages["影刀已抓取"].append(
-                    row["商品名称"]
-                )
-
-            for _, row in analyzed.iterrows():
-
-                pid = row["商品ID"]
-                seen.add(pid)
-
-                item = pool_map.get(pid)
-
-                if item is None:
-
-                    stage = "已核算净利"
-
-                elif item["上架表已生成"]:
-
-                    stage = "已生成上架表"
-
-                elif txt(item["俄语标题"]):
-
-                    stage = "已自动译俄语"
-
-                else:
-
-                    stage = "已核算净利"
-
-                stages[stage].append(
-                    row["商品名称"]
-                )
-
-            for pid, item in pool_map.items():
-
-                if pid in seen:
-                    continue
-
-                if item["上架表已生成"]:
-
-                    stage = "已生成上架表"
-
-                elif txt(item["俄语标题"]):
-
-                    stage = "已自动译俄语"
-
-                else:
-
-                    stage = "已核算净利"
-
-                stages[stage].append(
-                    item["中文商品名称"]
-                )
-
-            stage_cols = st.columns(4)
-
-            for col, (name, items) in zip(
-                stage_cols,
-                stages.items()
+            elif (
+                not item["消息ID"]
+                or not item["会话ID"]
             ):
 
-                with col:
-
-                    st.markdown(
-                        f'<div class="kanban-head">'
-                        f'{name}<br>{len(items)} 件</div>',
-                        unsafe_allow_html=True
-                    )
-
-                    for item in items[:4]:
-
-                        st.markdown(
-                            '<div class="kanban-item">'
-                            + html.escape(str(item)[:65])
-                            + '</div>',
-                            unsafe_allow_html=True
-                        )
-
-                    if not items:
-
-                        st.caption("暂无商品")
-
-                    elif len(items) > 4:
-
-                        st.caption(
-                            f"另有 {len(items)-4} 件"
-                        )
-
-            st.caption("已生成上架表不代表已在Ozon发布。")
-
-    with c2:
-
-        with st.container(border=True):
-
-            card_title("最新店铺动态与待办表")
-
-            events = load_events()
-
-            if events.empty:
-
-                st.info("尚无本地运营记录。")
+                st.warning(
+                    "缺少消息ID或会话ID，"
+                    "无法安全定位买家，请手动复制回复。"
+                )
 
             else:
 
-                table = """
-                <table class="event-table">
-                    <tr>
-                        <th>运营动态</th>
-                        <th>时间</th>
-                        <th>状态</th>
-                    </tr>
-                """
-
-                for _, row in events.iterrows():
-
-                    status = row["状态"]
-
-                    css = (
-                        "tag-green"
-                        if status == "完成"
-                        else "tag-orange"
-                        if status == "待处理"
-                        else "tag-blue"
-                    )
-
-                    table += (
-                        "<tr><td>"
-                        + html.escape(str(row["运营动态"]))
-                        + "</td><td>"
-                        + html.escape(str(row["时间"]))
-                        + f'</td><td><span class="{css}">'
-                        + html.escape(str(status))
-                        + "</span></td></tr>"
-                    )
-
-                table += "</table>"
-
-                st.markdown(
-                    table,
-                    unsafe_allow_html=True
-                )
-
-
-# ============================================================
-# PAGE 2：影刀抓数与智能选品
-# ============================================================
-
-def selection_page():
-
-    page_header(
-        "影刀抓数与智能选品",
-        "原始Excel直读 · 智能字段识别 · 自动利润核算"
-    )
-
-    left, right = st.columns([1.5, 1])
-
-    with left:
-
-        with st.container(border=True):
-
-            card_title("影刀RPA数据接入中心")
-
-            upload = st.file_uploader(
-                "上传影刀导出的原始Excel或CSV",
-                type=["xlsx", "xlsm", "xls", "csv", "txt"],
-                key="product_upload"
-            )
-
-            mode = st.selectbox(
-                "表头识别方式",
-                ["自动识别", "没有表头", "第一行是表头"]
-            )
-
-            encoding = st.selectbox(
-                "CSV编码",
-                [
-                    "自动",
-                    "utf-8-sig",
-                    "gb18030",
-                    "cp1251",
-                    "utf-16"
-                ]
-            )
-
-            sheet = 0
-
-            if (
-                upload is not None
-                and upload.name.lower().endswith(
-                    (".xlsx", ".xlsm", ".xls")
-                )
-            ):
+                payload = json.dumps(
+                    {
+                        "tasks": [{
+                            "task_id": selected_id,
+                            "message_id": item["消息ID"],
+                            "chat_id": item["会话ID"],
+                            "reply": reply
+                        }]
+                    },
+                    ensure_ascii=False,
+                    indent=2
+                ).encode("utf-8")
 
                 try:
 
-                    sheets = excel_sheet_names(
-                        upload.getvalue(),
-                        upload.name
+                    batch = publish_queue(
+                        "reply",
+                        payload,
+                        [selected_id]
                     )
 
-                    sheet = st.selectbox(
-                        "Excel工作表",
-                        sheets
+                    st.success(
+                        "已生成影刀客服发送队列。"
                     )
 
-                except Exception as error:
-
-                    st.info(f"工作表读取提示：{error}")
-
-            def import_file(content, name, selected_sheet):
-
-                raw = read_raw(
-                    content,
-                    name,
-                    selected_sheet,
-                    encoding
-                )
-
-                if raw.empty:
-
-                    st.info("文件没有可读取的数据。")
-                    return
-
-                data, mapping, methods, head = infer_columns(
-                    raw,
-                    mode
-                )
-
-                products = convert_products(
-                    data,
-                    mapping,
-                    methods
-                )
-
-                if products.empty:
-
-                    st.info("暂未识别到商品记录。")
-                    return
-
-                save_report("product_data", products)
-
-                st.session_state.raw_data = raw
-                st.session_state.source_name = name
-                st.session_state.import_mapping = mapping
-                st.session_state.import_header = head
-                st.session_state.revision += 1
-
-                add_event(
-                    f"影刀导入 {len(products)} 条商品记录"
-                )
-
-                snapshot()
-
-                refresh(
-                    f"成功读取{len(products)}条商品，"
-                    "缺失成本、重量、销量和评论已自动补全。"
-                )
-
-            if st.button(
-                "自动读取并智能分析",
-                type="primary",
-                use_container_width=True
-            ):
-
-                if upload is None:
-
-                    st.info("请先上传影刀文件。")
-
-                else:
-
-                    try:
-
-                        import_file(
-                            upload.getvalue(),
-                            upload.name,
-                            sheet
-                        )
-
-                    except Exception as error:
-
-                        st.warning(f"文件读取提示：{error}")
-
-            if st.button(
-                "读取本地 ozon_auto_data.csv",
-                use_container_width=True
-            ):
-
-                if AUTO_FILE.exists():
-
-                    try:
-
-                        import_file(
-                            AUTO_FILE.read_bytes(),
-                            AUTO_FILE.name,
-                            0
-                        )
-
-                    except Exception as error:
-
-                        st.warning(str(error))
-
-                else:
-
-                    st.info(
-                        "请将ozon_auto_data.csv"
-                        "放入app.py所在文件夹。"
+                    st.caption(
+                        "批次：" + batch
                     )
-
-    with right:
-
-        with st.container(border=True):
-
-            card_title("智能估算规则")
-
-            st.dataframe(
-                pd.DataFrame({
-                    "项目": [
-                        "采购成本",
-                        "商品重量",
-                        "月销量",
-                        "评论数"
-                    ],
-                    "默认估算": [
-                        f"人民币售价 × {cost_ratio}%",
-                        f"{default_weight}g",
-                        f"{default_sales}件",
-                        f"{default_reviews}条"
-                    ]
-                }),
-                hide_index=True,
-                use_container_width=True
-            )
-
-            st.success(
-                "支持无表头、俄语标题、重复价格列和₽符号。"
-            )
-
-            st.caption(
-                "估算值不是平台实际销量或市场成本。"
-            )
-
-            sample = pd.DataFrame([
-                [
-                    "Шерстяной шарф",
-                    "1 999 ₽",
-                    "1 999 ₽",
-                    "https://example.com/product/1"
-                ],
-                [
-                    "Домашние тапочки",
-                    "1 299 ₽",
-                    "1 299 ₽",
-                    "https://example.com/product/2"
-                ]
-            ])
-
-            output = io.BytesIO()
-
-            sample.to_excel(
-                output,
-                index=False,
-                header=False,
-                engine="openpyxl"
-            )
-
-            st.download_button(
-                "下载影刀无表头测试文件",
-                data=output.getvalue(),
-                file_name="影刀原始数据示例.xlsx",
-                mime=EXCEL_MIME,
-                use_container_width=True
-            )
-
-    # --------------------------------------------------------
-    # 原始表格预览及字段校正
-    # --------------------------------------------------------
-
-    raw = st.session_state.raw_data
-
-    if raw is not None and not raw.empty:
-
-        with st.expander("原始数据预览与字段校正"):
-
-            data, auto_map, methods, head = infer_columns(
-                raw,
-                mode
-            )
-
-            if head is None:
-
-                st.caption("无表头模式：保留第一条商品。")
-
-            else:
-
-                st.caption("已识别第一行为字段名称。")
-
-            preview = raw.copy()
-
-            preview.columns = [
-                get_column_letter(i + 1) + "列"
-                for i in range(len(preview.columns))
-            ]
-
-            st.dataframe(
-                preview.head(20),
-                hide_index=True,
-                use_container_width=True
-            )
-
-            options = [None] + list(data.columns)
-
-            def describe(col):
-
-                if col is None:
-                    return "不指定 / 自动估算"
-
-                samples = [
-                    txt(x)
-                    for x in data[col].head(2)
-                    if txt(x)
-                ]
-
-                return (
-                    get_column_letter(col + 1)
-                    + "列："
-                    + " | ".join(samples)[:65]
-                )
-
-            with st.form("mapping_form"):
-
-                mapping = {}
-                cols = st.columns(3)
-
-                for i, field in enumerate(PRODUCT_FIELDS):
-
-                    detected = auto_map.get(field)
-
-                    mapping[field] = cols[i % 3].selectbox(
-                        field,
-                        options,
-                        index=(
-                            options.index(detected)
-                            if detected in options
-                            else 0
-                        ),
-                        format_func=describe,
-                        key=(
-                            f"mapping_"
-                            f"{st.session_state.revision}_"
-                            f"{mode}_{field}"
-                        )
-                    )
-
-                if st.form_submit_button(
-                    "重新映射并计算",
-                    type="primary"
-                ):
-
-                    used = [
-                        col for col in mapping.values()
-                        if col is not None
-                    ]
-
-                    if len(used) != len(set(used)):
-
-                        st.info("请避免重复映射同一列。")
-
-                    else:
-
-                        products = convert_products(
-                            data,
-                            mapping,
-                            {
-                                field: "人工映射"
-                                for field, col in mapping.items()
-                                if col is not None
-                            }
-                        )
-
-                        if products.empty:
-
-                            st.info("当前映射没有商品记录。")
-
-                        else:
-
-                            save_report("product_data", products)
-
-                            st.session_state.revision += 1
-                            st.session_state.import_mapping = mapping
-
-                            add_event("重新校正影刀字段")
-
-                            snapshot()
-
-                            refresh("字段映射已更新。")
-
-    # --------------------------------------------------------
-    # 网页在线编辑
-    # --------------------------------------------------------
-
-    products = load_report("product_data")
-
-    if products.empty:
-
-        st.info("请先导入影刀商品文件。")
-        return
-
-    products = prepare_products(products)
-
-    with st.container(border=True):
-
-        card_title("商品成本与采集数据编辑中心")
-
-        st.caption(
-            "双击修改采购成本、售价、重量、销量及评论。"
-            "保存后自动重新计算利润。"
-        )
-
-        editor_hash = digest(
-            products.to_json(
-                force_ascii=False,
-                orient="records"
-            )
-        )
-
-        with st.form("product_editor_form"):
-
-            edited = st.data_editor(
-                products,
-                hide_index=True,
-                height=350,
-                use_container_width=True,
-                disabled=[
-                    *SOURCES.values(),
-                    "导入日期",
-                    "导入序号"
-                ],
-                key="product_edit_" + editor_hash,
-                column_config={
-                    "商品名称":
-                        st.column_config.TextColumn(
-                            width="large"
-                        ),
-                    "卢布售价(RUB)":
-                        st.column_config.NumberColumn(
-                            min_value=0.01,
-                            format="%.2f ₽"
-                        ),
-                    "采购成本(CNY)":
-                        st.column_config.NumberColumn(
-                            min_value=0.0,
-                            format="¥%.2f"
-                        ),
-                    "商品重量(g)":
-                        st.column_config.NumberColumn(
-                            min_value=1.0
-                        ),
-                    "月销量":
-                        st.column_config.NumberColumn(
-                            min_value=0.0,
-                            step=1.0
-                        ),
-                    "评论数":
-                        st.column_config.NumberColumn(
-                            min_value=0.0,
-                            step=1.0
-                        )
-                }
-            )
-
-            if st.form_submit_button(
-                "保存修改并重新计算利润",
-                type="primary",
-                use_container_width=True
-            ):
-
-                for idx in edited.index:
-
-                    for field, source in SOURCES.items():
-
-                        old = products.at[idx, field]
-                        new = edited.at[idx, field]
-
-                        changed = (
-                            False
-                            if pd.isna(old) and pd.isna(new)
-                            else True
-                            if pd.isna(old) or pd.isna(new)
-                            else old != new
-                        )
-
-                        if changed:
-
-                            edited.at[idx, source] = "人工修改"
-
-                save_report(
-                    "product_data",
-                    prepare_products(edited)
-                )
-
-                add_event("修改商品成本与选品参数")
-
-                st.session_state.revision += 1
-
-                snapshot()
-
-                refresh("商品资料已保存，利润重新计算完成。")
-
-    analyzed, pending = analyze_products(products)
-
-    if not pending.empty:
-
-        st.info(
-            f"{len(pending)}条记录需要补全名称或售价。"
-        )
-
-        with st.expander("查看待补全记录"):
-
-            st.dataframe(
-                pending,
-                hide_index=True,
-                use_container_width=True
-            )
-
-    if analyzed.empty:
-
-        st.info("暂无可核算商品，请补充名称与售价。")
-        return
-
-    selected = select_products(analyzed)
-    pool = load_pool()
-
-    # 选品KPI
-    with st.container(border=True):
-
-        c1, c2, c3, c4, c5 = st.columns(5)
-
-        c1.metric("有效商品", len(analyzed))
-        c2.metric("高潜商品", len(selected))
-
-        c3.metric(
-            "平均预估净利",
-            f"¥{analyzed['单件净利润(CNY)'].mean():.2f}"
-        )
-
-        c4.metric(
-            "平均净利率",
-            f"{analyzed['净利率(%)'].mean():.2f}%"
-        )
-
-        c5.metric("待上架库", len(pool))
-
-    # --------------------------------------------------------
-    # 全部商品始终展示，避免筛选后误认为无数据
-    # --------------------------------------------------------
-
-    visible = [
-        "商品名称",
-        "类目",
-        "卢布售价(RUB)",
-        "人民币售价(CNY)",
-        "采购成本(CNY)",
-        "商品重量(g)",
-        "跨境运费(CNY)",
-        "单件净利润(CNY)",
-        "净利率(%)",
-        "月销量",
-        "评论数",
-        "推荐指数",
-        "数据可靠性",
-        "商品链接"
-    ]
-
-    config = {
-        "商品链接":
-            st.column_config.LinkColumn(
-                display_text="查看商品"
-            ),
-        "推荐指数":
-            st.column_config.ProgressColumn(
-                min_value=0,
-                max_value=100,
-                format="%.1f"
-            ),
-        "单件净利润(CNY)":
-            st.column_config.NumberColumn(
-                format="¥%.2f"
-            ),
-        "净利率(%)":
-            st.column_config.NumberColumn(
-                format="%.2f%%"
-            )
-    }
-
-    with st.container(border=True):
-
-        card_title("全部商品智能利润分析")
-
-        st.dataframe(
-            analyzed[visible].round(2),
-            hide_index=True,
-            height=420,
-            use_container_width=True,
-            column_config=config
-        )
-
-    with st.container(border=True):
-
-        card_title("高潜商品筛选与一键入库")
-
-        if selected.empty:
-
-            st.info(
-                "当前没有符合筛选条件的商品，"
-                "请调整左侧财务或选品参数。"
-            )
-
-        else:
-
-            existing = (
-                set(pool["商品ID"])
-                if not pool.empty
-                else set()
-            )
-
-            display = selected[
-                ["商品ID"] + visible
-            ].copy()
-
-            display.insert(0, "勾选", False)
-
-            display.insert(
-                1,
-                "入库状态",
-                display["商品ID"].map(
-                    lambda x:
-                    "已入库" if x in existing else "待选择"
-                )
-            )
-
-            with st.form("add_pool_form"):
-
-                checked = st.data_editor(
-                    display,
-                    hide_index=True,
-                    use_container_width=True,
-                    height=400,
-                    disabled=[
-                        field for field in display.columns
-                        if field != "勾选"
-                    ],
-                    key="pick_" + digest(
-                        display.to_json(
-                            orient="records",
-                            force_ascii=False
-                        )
-                    ),
-                    column_config={
-                        **config,
-                        "商品ID": None,
-                        "勾选":
-                            st.column_config.CheckboxColumn(
-                                default=False
-                            )
-                    }
-                )
-
-                if st.form_submit_button(
-                    "一键加入待上架商品库",
-                    type="primary",
-                    use_container_width=True
-                ):
-
-                    ids = checked.loc[
-                        checked["勾选"],
-                        "商品ID"
-                    ]
-
-                    rows = selected[
-                        selected["商品ID"].isin(ids)
-                    ]
-
-                    if rows.empty:
-
-                        st.info("请先勾选商品。")
-
-                    else:
-
-                        added = add_pool(rows)
-
-                        add_event(
-                            f"新增{added}款待上架商品"
-                        )
-
-                        st.session_state.pool_revision += 1
-                        st.session_state.generated_export = None
-
-                        refresh(
-                            f"成功入库{added}款，"
-                            f"跳过{len(rows)-added}款重复商品。"
-                        )
-
-    download_excel(
-        "导出完整智能选品报告",
-        "Ozon智能选品报告V60.xlsx",
-        {
-            "全部商品": analyzed,
-            "高潜商品": selected,
-            "待补全商品": pending
-        },
-        "selection_export"
-    )
-
-    st.caption(
-        "利润未包含未录入的税费、广告、退货等成本。"
-        "默认销量和评论数仅供初步筛选。"
-    )
-
-
-# ============================================================
-# PAGE 3：自动译俄语上架
-# ============================================================
-
-def listing_page():
-
-    page_header(
-        "自动译俄语上架",
-        "批量中俄翻译 · 智能定价 · 上架Excel生成"
-    )
-
-    pool = load_pool()
-
-    if pool.empty:
-
-        st.info(
-            "请先在影刀抓数与智能选品页面勾选商品入库。"
-        )
-        return
-
-    with st.container(border=True):
-
-        c1, c2, c3, c4 = st.columns(4)
-
-        c1.metric("待上架商品", len(pool))
-
-        c2.metric(
-            "已有俄语标题",
-            int(pool["俄语标题"].map(txt).ne("").sum())
-        )
-
-        c3.metric("目标净利率", f"{target_margin}%")
-        c4.metric("计划活动折扣", f"{discount_rate}%")
-
-    allow_translation = st.checkbox(
-        "允许将选中的商品文案发送至Google翻译服务",
-        value=False
-    )
-
-    st.caption(
-        "免费联网翻译不需要API Key；"
-        "网络不可用时保留原文及已完成的翻译。"
-    )
-
-    with st.container(border=True):
-
-        card_title("待上架商品批量编辑中心")
-
-        display = pool.copy()
-
-        display.insert(0, "勾选", False)
-
-        with st.form("listing_edit_form"):
-
-            edited = st.data_editor(
-                display,
-                hide_index=True,
-                use_container_width=True,
-                height=440,
-                key=(
-                    "pool_"
-                    + str(st.session_state.pool_revision)
-                    + digest(display.to_json(
-                        orient="records",
-                        force_ascii=False
-                    ))
-                ),
-                disabled=[
-                    "商品ID",
-                    "推荐指数",
-                    "数据可靠性",
-                    "来源商品链接",
-                    "翻译状态",
-                    "上架表已生成",
-                    "市场参考售价(RUB)"
-                ],
-                column_config={
-                    "商品ID": None,
-                    "中文商品名称":
-                        st.column_config.TextColumn(
-                            width="large"
-                        ),
-                    "中文卖点":
-                        st.column_config.TextColumn(
-                            width="large"
-                        ),
-                    "俄语标题":
-                        st.column_config.TextColumn(
-                            width="large"
-                        ),
-                    "俄语描述":
-                        st.column_config.TextColumn(
-                            width="large"
-                        ),
-                    "已核对成本重量":
-                        st.column_config.CheckboxColumn(
-                            help="真实采购成本与物流计费重量均已核实"
-                        ),
-                    "确认划线价真实":
-                        st.column_config.CheckboxColumn(
-                            help="价格真实且符合平台折扣规则"
-                        )
-                }
-            )
-
-            c1, c2, c3, c4 = st.columns(4)
-
-            save = c1.form_submit_button(
-                "保存商品修改",
-                use_container_width=True
-            )
-
-            translate = c2.form_submit_button(
-                "批量自动译俄语",
-                type="primary",
-                disabled=not allow_translation,
-                use_container_width=True
-            )
-
-            pricing = c3.form_submit_button(
-                "自动定价全部商品",
-                use_container_width=True
-            )
-
-            remove = c4.form_submit_button(
-                "移除勾选商品",
-                use_container_width=True
-            )
-
-            if remove:
-
-                ids = edited.loc[
-                    edited["勾选"],
-                    "商品ID"
-                ].tolist()
-
-                if ids:
-
-                    delete_pool(ids)
-
-                    st.session_state.pool_revision += 1
-                    st.session_state.generated_export = None
-
-                    add_event(f"移除{len(ids)}款待上架商品")
-
-                    refresh("商品已移除。")
-
-            if save or translate or pricing:
-
-                try:
-
-                    selected_rows = edited.index[
-                        edited["勾选"]
-                    ].tolist()
-
-                    updated = edited.drop(
-                        columns=["勾选"]
-                    ).copy()
-
-                    updated = validate_pool(updated)
-
-                    for idx in updated.index:
-
-                        if (
-                            updated.at[idx, "采购成本(CNY)"]
-                            != pool.at[idx, "采购成本(CNY)"]
-                            or updated.at[idx, "商品重量(g)"]
-                            != pool.at[idx, "商品重量(g)"]
-                        ):
-
-                            updated.at[
-                                idx, "已核对成本重量"
-                            ] = False
-
-                        fields = [
-                            "货号", "俄语标题", "俄语描述",
-                            "目标定价(RUB)", "活动价(RUB)",
-                            "划线原价(RUB)", "商品重量(g)",
-                            "采购成本(CNY)", "主图链接",
-                            "类目", "库存数量", "发货仓库",
-                            "确认划线价真实"
-                        ]
-
-                        if any(
-                            txt(updated.at[idx, field])
-                            != txt(pool.at[idx, field])
-                            for field in fields
-                        ):
-
-                            updated.at[
-                                idx, "上架表已生成"
-                            ] = False
-
-                    # 免费批量翻译
-                    if translate:
-
-                        if not selected_rows:
-
-                            st.info("请先勾选需要翻译的商品。")
-
-                        else:
-
-                            progress = st.progress(0.0)
-
-                            success = 0
-
-                            for i, idx in enumerate(
-                                selected_rows
-                            ):
-
-                                title, title_ok = translate_text(
-                                    updated.at[
-                                        idx, "中文商品名称"
-                                    ],
-                                    "zh-CN",
-                                    "ru"
-                                )
-
-                                features = txt(
-                                    updated.at[idx, "中文卖点"]
-                                )
-
-                                if features:
-
-                                    desc, desc_ok = translate_text(
-                                        features,
-                                        "zh-CN",
-                                        "ru"
-                                    )
-
-                                else:
-
-                                    desc = ""
-                                    desc_ok = False
-
-                                if title_ok:
-
-                                    updated.at[
-                                        idx, "俄语标题"
-                                    ] = title
-
-                                if desc_ok:
-
-                                    updated.at[
-                                        idx, "俄语描述"
-                                    ] = desc
-
-                                if title_ok and desc_ok:
-
-                                    success += 1
-                                    state = "已自动翻译"
-
-                                elif title_ok:
-
-                                    state = "标题已译-描述待补"
-
-                                else:
-
-                                    state = "翻译失败-待重试"
-
-                                updated.at[
-                                    idx, "翻译状态"
-                                ] = state
-
-                                updated.at[
-                                    idx, "上架表已生成"
-                                ] = False
-
-                                progress.progress(
-                                    (i + 1) / len(selected_rows)
-                                )
-
-                                # 分批保存，避免中途失败丢失结果
-                                update_pool(
-                                    updated.loc[[idx]]
-                                )
-
-                            add_event(
-                                f"完成{success}款标题及卖点翻译"
-                            )
-
-                    # 目标净利率反推售价
-                    if pricing:
-
-                        for idx, row in updated.iterrows():
-
-                            plan = price_plan(
-                                row["采购成本(CNY)"],
-                                row["商品重量(g)"]
-                            )
-
-                            for field, value in plan.items():
-
-                                updated.at[idx, field] = value
-
-                        add_event(
-                            f"自动定价{len(updated)}款商品"
-                        )
-
-                    update_pool(
-                        validate_pool(updated)
-                    )
-
-                    st.session_state.pool_revision += 1
-                    st.session_state.generated_export = None
-
-                    refresh("商品库已更新，请检查翻译状态与售价。")
 
                 except Exception as error:
 
                     st.warning(str(error))
 
-    # --------------------------------------------------------
-    # 上架商品利润预览
-    # --------------------------------------------------------
-
-    pool = load_pool()
-
-    if pool.empty:
-        return
-
-    with st.container(border=True):
-
-        card_title("自动定价与活动利润测算")
-
-        items = []
-
-        for _, row in pool.iterrows():
-
-            profit, margin = unit_profit(
-                row["活动价(RUB)"],
-                row["采购成本(CNY)"],
-                row["商品重量(g)"]
-            )
-
-            items.append({
-                "商品名称": row["中文商品名称"],
-                "日常售价(RUB)": row["目标定价(RUB)"],
-                "活动价(RUB)": row["活动价(RUB)"],
-                "最低保本价(RUB)": floor_price(
-                    row["采购成本(CNY)"],
-                    row["商品重量(g)"]
-                ),
-                "预计净利润(CNY)": round(profit, 2),
-                "净利率(%)": round(margin, 2)
-            })
-
-        st.dataframe(
-            pd.DataFrame(items),
-            hide_index=True,
-            use_container_width=True
-        )
-
         st.caption(
-            "自动定价会保护设定的目标净利率。"
-            "划线原价仅为候选值，未经核实不会导出。"
+            "俄语回复采用本地场景词库。"
+            "未联网翻译买家隐私，不保证理解复杂语义，"
+            "批准前需人工核对。"
         )
 
-    # --------------------------------------------------------
-    # 批量上架草稿生成
-    # --------------------------------------------------------
+    # ========================================================
+    # 工作区4：影刀任务执行状态
+    # ========================================================
 
-    with st.container(border=True):
+    else:
 
-        card_title("Ozon批量上架Excel生成")
+        st.subheader("影刀任务执行状态")
 
-        mode = st.radio(
-            "导出价格类型",
-            ["活动成交价", "日常售价"],
-            horizontal=True
-        )
+        for kind, label in [
+            ("upload", "自动上架"),
+            ("reply", "客服发送")
+        ]:
 
-        try:
+            task, manifest, receipt = QUEUE_CONFIG[kind]
 
-            ozon_df, checks = make_ozon_export(
-                pool,
-                use_promo=(mode == "活动成交价")
-            )
+            with st.container(border=True):
 
-        except Exception as error:
+                st.markdown("**" + label + "**")
 
-            st.warning(f"请先核对商品数字字段：{error}")
-            return
+                if manifest.exists():
 
-        st.dataframe(
-            checks.drop(columns=["商品ID"]),
-            hide_index=True,
-            use_container_width=True
-        )
+                    info = read_json(manifest, {})
 
-        ready_count = int(
-            checks["基础校验通过"].sum()
-        )
+                    st.write(info)
 
-        st.caption(
-            f"基础校验通过 {ready_count}/{len(pool)} 款"
-        )
+                    if receipt.exists():
 
-        if st.button(
-            "一键生成Ozon批量上架表",
-            type="primary",
-            use_container_width=True
-        ):
+                        response = read_json(
+                            receipt,
+                            {}
+                        )
 
-            st.session_state.generated_export = {
-                "data": excel_bytes({
-                    "Ozon俄语上架字段": ozon_df,
-                    "库存仓库及校验": checks,
-                    "完整商品库": pool
-                }),
-                "mode": mode
-            }
+                        st.write(response)
 
-            updated = pool.copy()
+                        if response.get("status") == "failed":
 
-            # 标记草稿已生成，不代表正式上架
-            updated["上架表已生成"] = True
+                            st.warning(
+                                "影刀执行失败。任务已冻结，"
+                                "请人工核实平台状态后处理，"
+                                "系统不会自动重复提交。"
+                            )
 
-            update_pool(updated)
+                elif task.exists():
 
-            add_event(
-                f"生成{len(pool)}款Ozon上架草稿"
-            )
-
-            st.success("Excel草稿生成成功。")
-
-        generated = st.session_state.generated_export
-
-        if generated and generated["mode"] == mode:
-
-            st.download_button(
-                "下载Ozon批量上架Excel",
-                data=generated["data"],
-                file_name="Ozon批量上架表V60.xlsx",
-                mime=EXCEL_MIME,
-                use_container_width=True
-            )
-
-        st.caption(
-            "该文件为通用俄语字段草稿，"
-            "正式上架请使用对应类目的Ozon官方模板。"
-        )
-
-    # --------------------------------------------------------
-    # 官方类目模板填充
-    # --------------------------------------------------------
-
-    with st.container(border=True):
-
-        card_title("Ozon官方类目Excel模板填充")
-
-        template = st.file_uploader(
-            "上传Ozon卖家后台下载的官方Excel模板",
-            type=["xlsx"],
-            key="ozon_official_template"
-        )
-
-        ready = checks[
-            checks["基础校验通过"]
-        ]
-
-        if ready.empty:
-
-            st.info(
-                "请先完成商品俄语标题、描述、类目、主图，"
-                "并核实实际成本和重量。"
-            )
-            return
-
-        category = st.selectbox(
-            "选择本次上架类目",
-            ready["类目"].unique().tolist()
-        )
-
-        skus = ready.loc[
-            ready["类目"] == category,
-            "货号"
-        ]
-
-        category_data = ozon_df[
-            ozon_df["Артикул"].isin(skus)
-        ]
-
-        if template is None:
-            return
-
-        try:
-
-            content = template.getvalue()
-
-            workbook = load_workbook(
-                io.BytesIO(content)
-            )
-
-            sheet = st.selectbox(
-                "官方模板工作表",
-                workbook.sheetnames
-            )
-
-            ws = workbook[sheet]
-
-            head = st.number_input(
-                "官方字段所在行",
-                min_value=1,
-                max_value=100,
-                value=1
-            )
-
-            start = st.number_input(
-                "商品数据起始空白行",
-                min_value=2,
-                max_value=100000,
-                value=2
-            )
-
-            headers = {
-                0: "不填写"
-            }
-
-            for idx in range(
-                1,
-                min(ws.max_column, 500) + 1
-            ):
-
-                headers[idx] = txt(
-                    ws.cell(row=head, column=idx).value
-                )
-
-            workbook.close()
-
-            options = list(headers.keys())
-
-            mapping = {}
-
-            for field in OZON_HEADERS:
-
-                match = next(
-                    (
-                        idx
-                        for idx, value in headers.items()
-                        if idx > 0
-                        and header_key(value) == header_key(field)
-                    ),
-                    0
-                )
-
-                mapping[field] = st.selectbox(
-                    field,
-                    options,
-                    index=options.index(match),
-                    format_func=lambda x:
-                        "不填写"
-                        if x == 0
-                        else (
-                            get_column_letter(x)
-                            + "列："
-                            + headers[x]
-                        ),
-                    key=(
-                        f"official_{sheet}_{head}_{field}"
+                    st.warning(
+                        "发现未完整发布的任务文件，"
+                        "请先核实执行状态。"
                     )
-                )
-
-            confirmed = st.checkbox(
-                "确认类目、价格币种、重量单位及字段映射正确"
-            )
-
-            required = [
-                field for field in OZON_HEADERS
-                if field != "Цена до скидки"
-            ]
-
-            if confirmed:
-
-                if start <= head:
-
-                    st.info("数据起始行必须位于表头之后。")
-
-                elif any(
-                    mapping[field] == 0
-                    for field in required
-                ):
-
-                    st.info("请完成基础字段映射。")
 
                 else:
 
-                    filled = fill_template(
-                        content,
-                        sheet,
-                        start,
-                        mapping,
-                        category_data
-                    )
+                    st.info("当前没有等待执行的任务。")
 
-                    st.download_button(
-                        "导出已填充官方类目模板",
-                        data=filled,
-                        file_name="Ozon官方类目上传模板.xlsx",
-                        mime=EXCEL_MIME,
-                        use_container_width=True
-                    )
-
-            st.caption(
-                "正式上传前还需补齐官方类目的必填属性。"
-                "复杂Excel模板的特殊功能可能无法完整保留。"
-            )
-
-        except Exception as error:
-
-            st.warning(f"官方模板处理提示：{error}")
-
-
-# ============================================================
-# PAGE 4：店铺诊断与促单
-# ============================================================
-
-def diagnosis_page():
-
-    page_header(
-        "店铺诊断与促单",
-        "流量漏斗 · 商品瓶颈 · 利润保护式改价"
-    )
-
-    with st.container(border=True):
-
-        card_title("Ozon后台真实流量报表接入")
-
-        upload = st.file_uploader(
-            "上传商品表现或流量转化报表",
-            type=["xlsx", "xls", "csv"],
-            key="traffic_upload"
-        )
-
-        if upload is not None:
-
-            try:
-
-                sheet = 0
-
-                if upload.name.lower().endswith(
-                    (".xlsx", ".xls")
-                ):
-
-                    sheet = st.selectbox(
-                        "流量报表工作表",
-                        excel_sheet_names(
-                            upload.getvalue(),
-                            upload.name
-                        )
-                    )
-
-                raw = read_raw(
-                    upload.getvalue(),
-                    upload.name,
-                    sheet
-                )
-
-                if raw.empty:
-
-                    st.info("流量报表没有数据。")
-
-                else:
-
-                    auto_map, auto_skip = traffic_mapping(raw)
-
-                    skip = st.number_input(
-                        "跳过表头及说明行数",
-                        min_value=0,
-                        max_value=len(raw),
-                        value=min(auto_skip, len(raw))
-                    )
-
-                    mapping = {}
-
-                    options = [None] + list(raw.columns)
-
-                    columns = st.columns(3)
-
-                    for i, field in enumerate(TRAFFIC_FIELDS):
-
-                        col = auto_map.get(field)
-
-                        mapping[field] = columns[i % 3].selectbox(
-                            field,
-                            options,
-                            index=options.index(col),
-                            format_func=lambda x:
-                                "不指定"
-                                if x is None
-                                else get_column_letter(x + 1) + "列",
-                            key=(
-                                "traffic_"
-                                + digest(upload.name)
-                                + field
-                            )
-                        )
-
-                    with st.expander("查看原始报表"):
-
-                        st.dataframe(
-                            raw.head(15),
-                            use_container_width=True
-                        )
-
-                    if st.button(
-                        "自动诊断店铺商品",
-                        type="primary",
-                        use_container_width=True
-                    ):
-
-                        used = [
-                            x for x in mapping.values()
-                            if x is not None
-                        ]
-
-                        if len(used) != len(set(used)):
-
-                            st.info("字段映射存在重复列。")
-
-                        else:
-
-                            traffic = prepare_traffic(
-                                raw,
-                                mapping,
-                                skip
-                            )
-
-                            if traffic.empty:
-
-                                st.info(
-                                    "暂无完整有效的曝光、点击、"
-                                    "订单记录，请检查映射。"
-                                )
-
-                            else:
-
-                                save_report(
-                                    "traffic_data",
-                                    traffic
-                                )
-
-                                add_event(
-                                    f"导入{len(traffic)}条店铺流量记录"
-                                )
-
-                                refresh("店铺流量报表导入成功。")
-
-            except Exception as error:
-
-                st.warning(f"读取提示：{error}")
-
-    traffic = load_report("traffic_data")
-
-    if traffic.empty:
-
-        st.info("尚未导入真实店铺流量报表。")
-        return
-
-    needed = [
-        "商品名称", "曝光量",
-        "点击量", "订单量"
-    ]
-
-    if any(field not in traffic for field in needed):
-
-        st.info("请重新导入并映射历史流量报表。")
-        return
-
-    pool = load_pool()
-    result = diagnose(traffic, pool)
-
-    exposure = traffic["曝光量"].sum()
-    clicks = traffic["点击量"].sum()
-    orders = traffic["订单量"].sum()
-
-    with st.container(border=True):
-
-        cols = st.columns(5)
-
-        cols[0].metric("商品曝光", f"{exposure:,.0f}")
-        cols[1].metric("商品点击", f"{clicks:,.0f}")
-        cols[2].metric("订单数量", f"{orders:,.0f}")
-
-        cols[3].metric(
-            "点击率",
-            f"{ratio(clicks, exposure):.2f}%"
-            if exposure else "—"
-        )
-
-        cols[4].metric(
-            "订单转化率",
-            f"{ratio(orders, clicks):.2f}%"
-            if clicks else "—"
-        )
-
-    left, right = st.columns(2)
-
-    with left:
-
-        with st.container(border=True):
-
-            card_title("店铺销售转化漏斗")
-
-            if exposure >= clicks >= orders and exposure > 0:
-
-                fig = go.Figure(go.Funnel(
-                    y=[
-                        "曝光量",
-                        "点击量",
-                        "订单量"
-                    ],
-                    x=[
-                        exposure,
-                        clicks,
-                        orders
-                    ],
-                    marker=dict(
-                        color=[BLUE, "#79A9FF", GREEN]
-                    ),
-                    textinfo="value+percent initial"
-                ))
-
-                st.plotly_chart(
-                    style_chart(fig, 300),
-                    use_container_width=True
-                )
-
-            else:
-
-                st.info(
-                    "当前数据为零或统计口径不适合绘制漏斗。"
-                )
-
-    with right:
-
-        with st.container(border=True):
-
-            card_title("商品运营问题分布")
-
-            counts = result["诊断结果"].value_counts()
-
-            fig = px.bar(
-                x=counts.values,
-                y=counts.index,
-                orientation="h",
-                labels={
-                    "x": "商品数量",
-                    "y": "诊断问题"
-                },
-                color_discrete_sequence=[BLUE]
-            )
-
-            st.plotly_chart(
-                style_chart(fig, 300),
-                use_container_width=True
-            )
-
-    with st.container(border=True):
-
-        card_title("逐商品智能诊断与促单方案")
+        st.subheader("最近运行记录")
 
         st.dataframe(
-            result,
+            load_events(),
             hide_index=True,
-            use_container_width=True,
-            height=420
-        )
-
-    with st.container(border=True):
-
-        card_title("运营任务执行清单")
-
-        tasks = result[
-            result["优先级"] != "P3"
-        ].copy()
-
-        tasks.insert(0, "已完成", False)
-
-        tasks["负责人"] = ""
-        tasks["复盘记录"] = ""
-
-        edited = st.data_editor(
-            tasks,
-            hide_index=True,
-            use_container_width=True,
-            disabled=[
-                field for field in tasks.columns
-                if field not in [
-                    "已完成", "负责人", "复盘记录"
-                ]
-            ],
-            key="task_" + digest(
-                tasks.to_json(
-                    orient="records",
-                    force_ascii=False
-                )
-            )
-        )
-
-        download_excel(
-            "导出诊断及改价执行清单",
-            "Ozon诊断促单方案V60.xlsx",
-            {
-                "商品诊断": result,
-                "运营执行清单": edited
-            },
-            "diagnosis_export"
-        )
-
-    st.caption(
-        "5%和8%降价为运营测试假设。"
-        "只有匹配已核实成本的商品才生成具体改价金额。"
-        "系统不会自动修改Ozon平台价格。"
-    )
-
-
-# ============================================================
-# 19. 离线俄语客服模板库
-# 25种常见客服场景
-# ============================================================
-
-SERVICE_LIBRARY = [
-    (
-        "售前咨询", "товар|咨询|商品",
-        "Здравствуйте! Уточните, пожалуйста, Ваш вопрос.",
-        "您好！请进一步说明您想咨询的问题。"
-    ),
-    (
-        "商品材质", "материал|состав|шерсть|材质",
-        "Пожалуйста, ознакомьтесь с составом товара в его карточке.",
-        "请查看商品详情中的材质成分。"
-    ),
-    (
-        "商品尺寸", "размер|длина|ширина|尺寸",
-        "Размеры указаны в характеристиках товара.",
-        "商品尺寸请查看商品属性。"
-    ),
-    (
-        "商品颜色", "цвет|оттенок|颜色",
-        "Пожалуйста, выберите нужный цвет в карточке товара.",
-        "请在商品页面选择所需颜色。"
-    ),
-    (
-        "询问库存", "наличие|наличии|库存",
-        "Актуальное наличие товара отображается на Ozon.",
-        "最新库存以Ozon页面显示为准。"
-    ),
-    (
-        "询问补货", "когда появится|补货",
-        "Точная дата пополнения пока не подтверждена.",
-        "目前具体补货日期尚未确认。"
-    ),
-    (
-        "询问售价", "цена|стоимость|价格",
-        "Актуальная цена указана на странице товара.",
-        "当前价格以商品页面为准。"
-    ),
-    (
-        "询问折扣", "скидка|акция|折扣",
-        "Доступные скидки отображаются при оформлении заказа.",
-        "可用优惠请查看订单结算页面。"
-    ),
-    (
-        "物流查询", "где мой заказ|отследить|物流",
-        "Актуальный статус доставки можно проверить в разделе заказов Ozon.",
-        "您可以在Ozon订单页面查看最新物流状态。"
-    ),
-    (
-        "催促发货", "когда отправите|не отправили|催发货",
-        "Понимаем Ваше ожидание. Постараемся уточнить информацию об отправке.",
-        "我们理解您的等待，会尽力核实发货情况。"
-    ),
-    (
-        "送达时间", "когда доставят|срок доставки|送达",
-        "Предполагаемая дата доставки указана в Вашем заказе.",
-        "预计送达时间请查看订单页面。"
-    ),
-    (
-        "物流延迟", "задержка|долго|延迟",
-        "Нам жаль, что доставка занимает больше времени. Спасибо за терпение.",
-        "很抱歉配送时间超出预期，感谢您的耐心等待。"
-    ),
-    (
-        "未收到商品", "не получил|не пришел|未收到",
-        "Проверьте статус заказа и при необходимости обратитесь в поддержку Ozon.",
-        "请检查订单状态，必要时联系Ozon客服。"
-    ),
-    (
-        "包装破损", "повреждена упаковка|破损",
-        "Приносим извинения. Пожалуйста, зафиксируйте состояние товара и оформите обращение через Ozon.",
-        "很抱歉，请记录商品状态并通过Ozon提交申请。"
-    ),
-    (
-        "商品发错", "не тот товар|перепутали|发错",
-        "Нам жаль, что возникла такая ситуация. Уточните, пожалуйста, чем товар отличается от заказанного.",
-        "很抱歉，请说明收到的商品与所订商品的差异。"
-    ),
-    (
-        "质量问题", "брак|дефект|质量|瑕疵",
-        "Пожалуйста, опишите обнаруженный дефект. Постараемся помочь в рамках правил Ozon.",
-        "请描述具体瑕疵，我们会根据平台规则协助处理。"
-    ),
-    (
-        "尺寸不合适", "не подошел размер|尺寸不合适",
-        "Нам жаль, что размер Вам не подошёл. Проверьте доступные варианты возврата.",
-        "很遗憾尺寸不合适，请查看订单中的退货选项。"
-    ),
-    (
-        "申请退货", "вернуть товар|возврат товара|退货",
-        "Для оформления возврата откройте заказ и следуйте инструкциям Ozon.",
-        "如需退货，请打开订单并按照Ozon指引操作。"
-    ),
-    (
-        "申请退款", "вернуть деньги|возврат денег|退款",
-        "Пожалуйста, оформите обращение по возврату средств через Ozon.",
-        "请通过Ozon订单页面提交退款申请。"
-    ),
-    (
-        "退款进度", "когда вернут деньги|деньги не вернули|退款进度",
-        "Статус возврата средств можно проверить в заказе или уточнить у поддержки Ozon.",
-        "退款进度请查看订单状态或联系平台客服。"
-    ),
-    (
-        "取消订单", "отменить заказ|отмена|取消订单",
-        "Возможность отмены зависит от текущего статуса заказа.",
-        "能否取消订单取决于订单当前状态。"
-    ),
-    (
-        "好评感谢", "спасибо|отлично|понравилось|好评",
-        "Большое спасибо за Ваш отзыв! Благодарим Вас за доверие.",
-        "非常感谢您的评价，感谢您的信任。"
-    ),
-    (
-        "中评沟通", "нормально|неплохо|中评",
-        "Спасибо за Ваш отзыв! Будем благодарны за уточнение, что можно улучшить.",
-        "感谢您的评价，欢迎告诉我们可以改进的地方。"
-    ),
-    (
-        "差评挽回", "не понравилось|не рекомендую|плохо|差评",
-        "Нам жаль, что товар не оправдал Ваших ожиданий. Уточните, пожалуйста, что именно Вас не устроило.",
-        "很遗憾商品未达到您的预期，请说明具体不满意的地方。"
-    ),
-    (
-        "通用问题", "",
-        "Здравствуйте! Спасибо за обращение. Уточните, пожалуйста, Ваш вопрос.",
-        "您好！感谢您的咨询，请进一步说明问题。"
-    )
-]
-
-
-def match_service(message):
-
-    text = norm(message).casefold().replace("ё", "е")
-
-    scored = []
-
-    for item in SERVICE_LIBRARY:
-
-        score = sum(
-            len(word) ** 2
-            for word in item[1].split("|")
-            if word
-            and word.casefold().replace("ё", "е") in text
-        )
-
-        if item[0] == "好评感谢" and any(
-            x in text for x in [
-                "не понравилось",
-                "не рекомендую",
-                "不满意",
-                "差评"
-            ]
-        ):
-
-            score = 0
-
-        if score > 0:
-            scored.append((score, item))
-
-    if not scored:
-        return SERVICE_LIBRARY[-1]
-
-    return max(
-        scored,
-        key=lambda x: x[0]
-    )[1]
-
-
-# ============================================================
-# PAGE 5：双语客服与评价
-# ============================================================
-
-def service_page():
-
-    page_header(
-        "双语客服与评价",
-        "俄语自动译中文 · 中文自动译俄语 · 离线客服话术"
-    )
-
-    allow = st.checkbox(
-        "允许将本次输入发送至Google翻译服务",
-        value=False,
-        key="service_translation_permission"
-    )
-
-    st.caption(
-        "请先删除买家的姓名、电话、地址、"
-        "订单号等个人信息，再使用翻译功能。"
-    )
-
-    left, right = st.columns(2)
-
-    with left:
-
-        with st.container(border=True):
-
-            card_title("买家俄语消息 → 中文翻译")
-
-            message = st.text_area(
-                "粘贴买家俄语消息或评价",
-                height=160,
-                placeholder="Здравствуйте! Где мой заказ?"
-            )
-
-            if st.button(
-                "一键翻译成中文",
-                type="primary",
-                disabled=not allow,
-                use_container_width=True
-            ):
-
-                translation, success = translate_text(
-                    message,
-                    "ru",
-                    "zh-CN"
-                )
-
-                st.session_state.buyer_translation = translation
-
-                if not success:
-
-                    st.info(
-                        "可使用下方离线场景话术作为替代。"
-                    )
-
-            st.text_area(
-                "中文翻译结果",
-                value=st.session_state.buyer_translation,
-                height=130,
-                disabled=True
-            )
-
-    with right:
-
-        with st.container(border=True):
-
-            card_title("中文回复 → 礼貌俄语")
-
-            reply_cn = st.text_area(
-                "输入需要回复买家的中文内容",
-                height=160,
-                placeholder=(
-                    "您好，感谢您的耐心等待，"
-                    "请查看订单页面的最新物流状态。"
-                )
-            )
-
-            if st.button(
-                "一键生成礼貌俄语回复",
-                type="primary",
-                disabled=not allow,
-                use_container_width=True
-            ):
-
-                reply, success = translate_text(
-                    reply_cn,
-                    "zh-CN",
-                    "ru"
-                )
-
-                st.session_state.reply_translation = (
-                    russian_polite(reply)
-                    if success
-                    else reply
-                )
-
-            st.code(
-                st.session_state.reply_translation
-                or "俄语回复将在此处显示",
-                language=None
-            )
-
-            st.caption("点击代码框右上角即可复制。")
-
-    # --------------------------------------------------------
-    # 离线客服模板
-    # --------------------------------------------------------
-
-    with st.container(border=True):
-
-        card_title("智能客服场景匹配")
-
-        scene = st.selectbox(
-            "选择客服场景",
-            ["自动识别"]
-            + [item[0] for item in SERVICE_LIBRARY]
-        )
-
-        if scene == "自动识别":
-
-            item = match_service(message)
-
-        else:
-
-            item = next(
-                row for row in SERVICE_LIBRARY
-                if row[0] == scene
-            )
-
-        st.success("推荐场景：" + item[0])
-
-        c1, c2 = st.columns(2)
-
-        with c1:
-
-            st.markdown("**俄语标准回复**")
-
-            st.code(
-                item[2],
-                language=None
-            )
-
-        with c2:
-
-            st.markdown("**中文对照**")
-
-            st.write(item[3])
-
-        if st.button(
-            "加入客服待办",
             use_container_width=True
-        ):
-
-            if not message.strip():
-
-                st.info("请先输入买家消息。")
-
-            else:
-
-                save_customer_task(
-                    message,
-                    st.session_state.buyer_translation,
-                    item[2]
-                )
-
-                add_event(
-                    "新增俄语客服待办",
-                    "待处理"
-                )
-
-                snapshot()
-
-                refresh("已加入本地客服待办。")
-
-    # --------------------------------------------------------
-    # 客服咨询待办管理
-    # --------------------------------------------------------
-
-    with st.container(border=True):
-
-        card_title("待处理俄语咨询管理")
-
-        tasks = load_customer_tasks()
-
-        st.metric(
-            "待处理咨询",
-            pending_messages()
         )
 
-        if not tasks.empty:
 
-            edited = st.data_editor(
-                tasks,
-                hide_index=True,
-                use_container_width=True,
-                disabled=[
-                    field for field in tasks.columns
-                    if field != "状态"
-                ],
-                column_config={
-                    "状态":
-                        st.column_config.SelectboxColumn(
-                            options=["待处理", "已完成"],
-                            required=True
-                        )
-                },
-                key="service_tasks_" + digest(
-                    tasks.to_json(
-                        orient="records",
-                        force_ascii=False
-                    )
-                )
-            )
+operation_center()
 
-            if st.button("保存客服处理状态"):
-
-                with db() as conn:
-
-                    for _, row in edited.iterrows():
-
-                        conn.execute("""
-                            UPDATE customer_tasks
-                            SET status = ?
-                            WHERE id = ?
-                        """, (
-                            row["状态"],
-                            int(row["id"])
-                        ))
-
-                add_event("更新客服待办处理状态")
-
-                snapshot()
-
-                refresh("客服状态已更新。")
-
-        else:
-
-            st.info("目前没有本地客服待办。")
-
-    with st.expander("查看全部25种中俄双语客服话术"):
-
-        query = st.text_input(
-            "搜索关键词",
-            placeholder="退款、物流、材质、好评"
-        )
-
-        for item in SERVICE_LIBRARY:
-
-            if (
-                query
-                and query.casefold()
-                not in " ".join(item).casefold()
-            ):
-
-                continue
-
-            st.markdown("**" + item[0] + "**")
-
-            st.code(item[2], language=None)
-
-            st.write(item[3])
-
-            st.divider()
-
-        download_excel(
-            "导出完整中俄双语客服话术",
-            "Ozon中俄双语客服话术库.xlsx",
-            {
-                "客服话术": pd.DataFrame(
-                    SERVICE_LIBRARY,
-                    columns=[
-                        "客服场景",
-                        "关键词",
-                        "俄语回复",
-                        "中文对照"
-                    ]
-                )
-            },
-            "service_library_export"
-        )
-
-    st.caption(
-        "离线关键词匹配不是完整翻译。"
-        "在线翻译可能存在语义偏差，发送前请人工核对。"
-        "本系统不会自动发送买家消息。"
-    )
-
-
-# ============================================================
-# 20. 页面路由
-# ============================================================
-
-try:
-
-    if page == "数据驾驶舱":
-
-        dashboard_page()
-
-    elif page == "影刀抓数与智能选品":
-
-        selection_page()
-
-    elif page == "自动译俄语上架":
-
-        listing_page()
-
-    elif page == "店铺诊断与促单":
-
-        diagnosis_page()
-
-    elif page == "双语客服与评价":
-
-        service_page()
-
-except Exception as error:
-
-    st.warning(
-        f"当前模块处理提示：{error}"
-    )
-
-    st.info(
-        "请检查数据格式或财务参数，"
-        "也可以切换其他运营模块继续使用。"
-    )
-
-
-# ============================================================
-# 21. 系统页脚
-# ============================================================
-
-st.markdown("""
-<div style="
-    text-align:center;
-    color:#A0ABBC;
-    font-size:12px;
-    padding:25px 0 10px 0;
-">
-    Ozon 智选 ERP V6.0 · 智能跨境电商运营系统
-    · Streamlit + SQLite + Plotly
-    · 非Ozon官方软件
-</div>
-""", unsafe_allow_html=True)
+st.caption(
+    "Ozon ERP V7.0 ｜ 本地文件同步模式"
+    " ｜ 无Seller API Key"
+    " ｜ 非Ozon官方软件"
+)
