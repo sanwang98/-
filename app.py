@@ -2707,7 +2707,58 @@ def demo_alerts():
     ])
 
 
-def metrics_for(products, selected, alerts):
+def store_metrics(monitor):
+    def total(field):
+        if monitor.empty or field not in monitor:
+            return None
+
+        values = pd.to_numeric(
+            monitor[field], errors="coerce"
+        ).dropna()
+
+        return float(values.sum()) if not values.empty else None
+
+    orders = total("订单量")
+    clicks = total("点击量")
+    prices = pd.to_numeric(
+        monitor.get(
+            "当前售价(RUB)",
+            pd.Series(index=monitor.index, dtype=float)
+        ),
+        errors="coerce"
+    )
+    order_values = pd.to_numeric(
+        monitor.get(
+            "订单量",
+            pd.Series(index=monitor.index, dtype=float)
+        ),
+        errors="coerce"
+    )
+    valid_sales = order_values.notna() & prices.notna()
+    estimated_sales = (
+        float((order_values[valid_sales] * prices[valid_sales]).sum())
+        if valid_sales.any() else None
+    )
+
+    return {
+        "monitor_products": len(monitor),
+        "impressions": total("曝光量"),
+        "clicks": clicks,
+        "orders": orders,
+        "estimated_sales_rub": estimated_sales,
+        "conversion_rate": (
+            orders / clicks * 100
+            if orders is not None and clicks
+            else None
+        )
+    }
+
+
+def metrics_for(products, selected, alerts, monitor=None):
+    monitor = (
+        monitor if monitor is not None else pd.DataFrame()
+    )
+
     return {
         "total": len(products),
         "qualified": len(selected),
@@ -2715,7 +2766,8 @@ def metrics_for(products, selected, alerts):
         "total_profit": (
             float(products["单件净利润(CNY)"].sum())
             if not products.empty else 0.0
-        )
+        ),
+        **store_metrics(monitor)
     }
 
 
@@ -2752,7 +2804,7 @@ def demo_history(current):
     return pd.DataFrame(rows)
 
 
-def real_history(current):
+def real_history(current, days=7):
     with db() as conn:
         if not analyzed.empty or not monitor.empty:
             conn.execute("""
@@ -2772,7 +2824,7 @@ def real_history(current):
             WHERE day>=?
             ORDER BY day
         """, (
-            (date.today()-timedelta(days=6)).isoformat(),
+            (date.today()-timedelta(days=days-1)).isoformat(),
         )).fetchall()
 
     return pd.DataFrame([
@@ -3020,6 +3072,65 @@ def trend_chart(history):
     )
 
 
+def store_trend_chart(history, fields):
+    labels = {
+        "impressions": ("曝光量", GREEN),
+        "clicks": ("点击量", BLUE),
+        "orders": ("订单量", ORANGE)
+    }
+    fig = go.Figure()
+
+    if not history.empty:
+        data = history.copy()
+        data["day"] = data["day"].astype(str)
+
+        for field in fields:
+            if field not in labels or field not in data:
+                continue
+
+            values = pd.to_numeric(
+                data[field], errors="coerce"
+            )
+
+            if values.notna().any():
+                label, color = labels[field]
+                fig.add_trace(go.Scatter(
+                    x=data["day"],
+                    y=values,
+                    name=label,
+                    mode="lines+markers",
+                    line=dict(color=color, width=2.5),
+                    marker=dict(size=6),
+                    connectgaps=False
+                ))
+
+    fig.update_layout(hovermode="x unified")
+
+    if not fig.data:
+        fig.add_annotation(
+            text="导入后台监控报表后，将逐日显示曝光、点击和订单趋势",
+            x=0.5,
+            y=0.5,
+            xref="paper",
+            yref="paper",
+            showarrow=False,
+            font=dict(color=MUTED, size=13)
+        )
+
+    fig.update_yaxes(rangemode="tozero")
+    chart_style(fig, height=300, legend=bool(fig.data))
+    fig.update_layout(
+        margin=dict(l=12, r=12, t=42, b=12),
+        legend=dict(
+            orientation="h",
+            y=1.12,
+            x=0.01,
+            font=dict(size=11)
+        )
+    )
+    return fig
+
+
 def pill(label, color="green"):
     return (
         f'<span class="pill pill-{color}">'
@@ -3081,12 +3192,22 @@ def dashboard_page():
 
     sync_banner()
 
+    history_days = st.selectbox(
+        "趋势周期",
+        options=[7, 30],
+        format_func=lambda days: f"近{days}天",
+        index=0,
+        key="dashboard_history_days"
+    )
+
     actual_metrics = metrics_for(
-        analyzed, qualified, issues
+        analyzed, qualified, issues, monitor
     )
 
     # 真实历史数据始终独立保存
-    actual_history = real_history(actual_metrics)
+    actual_history = real_history(
+        actual_metrics, days=history_days
+    )
 
     demo_mode = False
 
@@ -3122,40 +3243,72 @@ def dashboard_page():
         history = actual_history
 
     # --------------------------------------------------------
-    # 第一行：4列KPI
+    # 店铺经营指标与趋势
     # --------------------------------------------------------
 
-    kpis = [
+    st.subheader("店铺经营分析")
+
+    def display_count(value):
+        return "—" if value is None else f"{value:,.0f}"
+
+    metrics = [
+        ("监控商品", display_count(actual_metrics["monitor_products"])),
+        ("曝光量", display_count(actual_metrics["impressions"])),
+        ("点击量", display_count(actual_metrics["clicks"])),
+        ("报表订单量", display_count(actual_metrics["orders"])),
         (
-            "监控选品总量",
-            current["total"],
-            "total","▤",GREEN
+            "预估成交额（RUB）",
+            "—" if actual_metrics["estimated_sales_rub"] is None
+            else f"₽{actual_metrics['estimated_sales_rub']:,.2f}"
         ),
         (
-            "高潜爆款SKU",
-            current["qualified"],
-            "qualified","◆",BLUE
-        ),
-        (
-            "待处理店铺异常",
-            current["issues"],
-            "issues","!",ORANGE
-        ),
-        (
-            "预估总净利润",
-            current["total_profit"],
-            "total_profit","¥",PURPLE
+            "点击转化率",
+            "—" if actual_metrics["conversion_rate"] is None
+            else f"{actual_metrics['conversion_rate']:.2f}%"
         )
     ]
 
-    for col, item in zip(st.columns(4), kpis):
-        with col:
-            kpi_card(*item, history)
+    for column, (label, value) in zip(
+        st.columns(6), metrics
+    ):
+        with column:
+            with st.container(border=True):
+                st.metric(label, value)
 
     st.caption(
-        "预估总净利润＝当前每款有效SKU各销售1件的利润合计。"
-        "汇率及佣金为可调整测算参数。"
+        "成交额为订单量 × 当前售价的估算值，不等同于平台实收；"
+        "指标范围取决于导入的后台报表。"
     )
+
+    with st.container(border=True):
+        chart_header, chart_options = st.columns([4, 1])
+
+        with chart_header:
+            card_title(f"店铺经营趋势（近{history_days}天）")
+
+        with chart_options:
+            trend_fields = st.multiselect(
+                "显示指标",
+                options=["impressions", "clicks", "orders"],
+                default=["impressions", "clicks", "orders"],
+                format_func={
+                    "impressions": "曝光量",
+                    "clicks": "点击量",
+                    "orders": "订单量"
+                }.get,
+                label_visibility="collapsed",
+                key="store_trend_fields"
+            )
+
+        plot(
+            store_trend_chart(actual_history, trend_fields),
+            f"store_trend_{history_days}"
+        )
+
+        st.caption(
+            "趋势由每天打开系统时保存的后台报表快照累积；"
+            "首次导入后需要逐日积累历史。"
+        )
 
     # --------------------------------------------------------
     # 主区域：左侧约77% + 右侧约23%
